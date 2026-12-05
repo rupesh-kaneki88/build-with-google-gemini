@@ -1,0 +1,31 @@
+# Local planning and handoff material
+/agent.md
+/artifacts/
+
+# Local configuration and cloud credentials
+.env
+.env.*
+!.env.example
+/.aws/
+/credentials/
+credentials.json
+application_default_credentials.json
+service-account*.json
+
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Runtime data
+expenses.json
+*.log
+
+# Frontend dependencies and local editor files
+node_modules/
+.DS_Store
+.vscode/
+.idea/

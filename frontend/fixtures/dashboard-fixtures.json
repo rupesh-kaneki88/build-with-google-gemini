@@ -1,0 +1,140 @@
+{
+  "happy_quote": {
+    "session_id": "demo-A",
+    "quote_version": 1,
+    "state": "AWAITING_CONFIRMATION",
+    "message": "Cab ₹420 and eight lunches ₹2,160. Total ₹2,580. Shall I book both?",
+    "total_inr": 2580,
+    "tasks": [
+      {
+        "category": "cab",
+        "vendor": "Demo City Cabs",
+        "summary": "Prime Sedan · Koramangala to BLR Airport · 6 PM IST",
+        "amount_inr": 420,
+        "status": "QUOTED",
+        "receipt_id": null
+      },
+      {
+        "category": "food",
+        "vendor": "Demo Office Kitchen",
+        "summary": "8 × Veg Executive Thali · Office",
+        "amount_inr": 2160,
+        "status": "QUOTED",
+        "receipt_id": null
+      }
+    ],
+    "expenses": [],
+    "latency_ms": null
+  },
+  "happy_booked": {
+    "session_id": "demo-A",
+    "quote_version": 1,
+    "state": "COMPLETED",
+    "message": "Cab booked and lunches placed. Two expenses recorded.",
+    "total_inr": 2580,
+    "tasks": [
+      {
+        "category": "cab",
+        "vendor": "Demo City Cabs",
+        "summary": "Prime Sedan · Koramangala to BLR Airport · 6 PM IST",
+        "amount_inr": 420,
+        "status": "BOOKED",
+        "receipt_id": "CAB-882"
+      },
+      {
+        "category": "food",
+        "vendor": "Demo Office Kitchen",
+        "summary": "8 × Veg Executive Thali · Office",
+        "amount_inr": 2160,
+        "status": "PLACED",
+        "receipt_id": "FOD-419"
+      }
+    ],
+    "expenses": [
+      {
+        "timestamp": "2026-12-05T12:30:00+05:30",
+        "order_id": "CAB-882",
+        "category": "cab",
+        "vendor": "Demo City Cabs",
+        "amount_inr": 420,
+        "gst_status": "GST Verified",
+        "approved_by": "Demo coordinator"
+      },
+      {
+        "timestamp": "2026-12-05T12:30:00+05:30",
+        "order_id": "FOD-419",
+        "category": "food",
+        "vendor": "Demo Office Kitchen",
+        "amount_inr": 2160,
+        "gst_status": "GST Verified",
+        "approved_by": "Demo coordinator"
+      }
+    ],
+    "latency_ms": null
+  },
+  "premium_warning": {
+    "session_id": "demo-B",
+    "quote_version": 1,
+    "state": "POLICY_WARNING",
+    "message": "₹4,500 exceeds the meal cap by ₹1,500 and the per-person cap by ₹100. Would you like a quote for the ₹2,700 combo?",
+    "total_inr": 4500,
+    "tasks": [
+      {
+        "category": "food",
+        "vendor": "Demo Office Kitchen",
+        "summary": "10 × Premium Biryani Feast",
+        "amount_inr": 4500,
+        "status": "QUOTED",
+        "receipt_id": null
+      }
+    ],
+    "expenses": [],
+    "latency_ms": null
+  },
+  "revised_combo": {
+    "session_id": "demo-B",
+    "quote_version": 2,
+    "state": "AWAITING_CONFIRMATION",
+    "message": "Ten office combos, ₹270 per person, ₹2,700 total. Shall I place this order?",
+    "total_inr": 2700,
+    "tasks": [
+      {
+        "category": "food",
+        "vendor": "Demo Office Kitchen",
+        "summary": "10 × Office Combo",
+        "amount_inr": 2700,
+        "status": "QUOTED",
+        "receipt_id": null
+      }
+    ],
+    "expenses": [],
+    "latency_ms": null
+  },
+  "hinglish_quote": {
+    "session_id": "demo-C",
+    "quote_version": 1,
+    "state": "AWAITING_CONFIRMATION",
+    "message": "Office se Indiranagar ki cab 4 PM par ₹420, aur 6 snacks ₹540. Total ₹960. Book kar doon?",
+    "total_inr": 960,
+    "tasks": [
+      {
+        "category": "cab",
+        "vendor": "Demo City Cabs",
+        "summary": "Prime Sedan · Office to Indiranagar · 4 PM IST",
+        "amount_inr": 420,
+        "status": "QUOTED",
+        "receipt_id": null
+      },
+      {
+        "category": "food",
+        "vendor": "Demo Office Kitchen",
+        "summary": "6 × Veg Snack Box · Office",
+        "amount_inr": 540,
+        "status": "QUOTED",
+        "receipt_id": null
+      }
+    ],
+    "expenses": [],
+    "latency_ms": null
+  }
+}

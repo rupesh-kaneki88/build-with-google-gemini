@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Receipt preview · SpeakOnce</title>
+  <link rel="stylesheet" href="./receipt-panel.css">
+</head>
+<body class="preview">
+  <main>
+    <h1>Receipt preview</h1>
+    <label for="scenario">Sample data</label>
+    <select id="scenario" disabled></select>
+    <section id="receipt-panel" aria-label="Quote and receipts" aria-live="polite"></section>
+    <details>
+      <summary>View sample JSON</summary>
+      <pre id="sample-json"></pre>
+    </details>
+  </main>
+  <script type="module">
+    import { renderReceiptPanel } from "./receipt-panel.js";
+
+    const selector = document.querySelector("#scenario");
+    const sample = document.querySelector("#sample-json");
+
+    async function startPreview() {
+      const response = await fetch("./fixtures/dashboard-fixtures.json");
+      if (!response.ok) throw new Error("Could not load the sample data.");
+      const scenarios = await response.json();
+      for (const key of Object.keys(scenarios)) {
+        selector.add(new Option(key.replaceAll("_", " "), key));
+      }
+
+      function showSelection() {
+        const snapshot = scenarios[selector.value];
+        renderReceiptPanel(snapshot);
+        sample.textContent = JSON.stringify(snapshot, null, 2);
+      }
+
+      selector.addEventListener("change", showSelection);
+      showSelection();
+      selector.disabled = false;
+    }
+
+    startPreview().catch((error) => {
+      document.querySelector("#receipt-panel").textContent = error.message;
+    });
+  </script>
+</body>
+</html>

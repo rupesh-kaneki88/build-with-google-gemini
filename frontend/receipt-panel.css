@@ -1,0 +1,39 @@
+.preview {
+  margin: 0;
+  color: #202b35;
+  background: #f6f8fa;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+
+.preview main {
+  max-width: 48rem;
+  margin: 2rem auto;
+  padding: 0 1rem;
+}
+
+.preview select {
+  margin-inline-start: 0.5rem;
+  padding: 0.35rem;
+  font: inherit;
+}
+
+.preview pre {
+  overflow-x: auto;
+}
+
+#receipt-panel {
+  margin-block: 1rem;
+  padding: 1rem 1.25rem;
+  background: white;
+  border: 1px solid #cbd4dc;
+  border-radius: 0.5rem;
+}
+
+#receipt-panel h2 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+#receipt-panel h2::first-letter {
+  text-transform: uppercase;
+}
