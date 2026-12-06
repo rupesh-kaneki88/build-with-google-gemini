@@ -140,7 +140,6 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "office_name": profile.office_name,
             "office_location": profile.office_location,
             "delivery_location": profile.default_delivery_location,
-            "approver_name": profile.approver_name,
             "timezone": profile.timezone,
         }
 
@@ -175,7 +174,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     capture_id=str(capture_id) if capture_id else None,
                 )
                 if snap.message and snap.state != "IDLE":
-                    request.app.state.speech.prefetch(snap.message, language=snap.language)
+                    request.app.state.speech.prefetch(snap.speech_to_prefetch, language=snap.language)
                 return snap
             except SessionNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -197,7 +196,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 text=body.text, session_id=body.session_id
             )
             if snap.message and snap.state != "IDLE":
-                request.app.state.speech.prefetch(snap.message, language=snap.language)
+                request.app.state.speech.prefetch(snap.speech_to_prefetch, language=snap.language)
             return snap
         except SessionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -230,7 +229,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         session_id: str,
         request: Request,
         quote_version: int = Query(ge=0),
-        prompt: Optional[Literal["anything_else", "executing"]] = Query(default=None),
+        prompt: Optional[Literal["anything_else", "executing", "reply"]] = Query(default=None),
     ) -> Response:
         try:
             snapshot = await request.app.state.sessions.get_snapshot(session_id)
@@ -241,7 +240,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         settings = request.app.state.settings
         if settings.cloud_ready_reason:
             raise HTTPException(503, "Spoken replies need a configured Vertex project.")
-        if prompt == "anything_else":
+        if prompt == "reply":
+            spoken_text = snapshot.message
+        elif prompt == "anything_else":
             spoken_text = (
                 "Confirm karne se pehle kya aap kuch aur add ya change karna chahte hain?"
                 if snapshot.language == "hinglish"

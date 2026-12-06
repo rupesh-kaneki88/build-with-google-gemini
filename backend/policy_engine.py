@@ -91,6 +91,7 @@ class QuoteRequestInput(BaseModel):
     office_address: Optional[str] = None
     language: Optional[LanguageChoice] = None
     accept_alternative: bool = False
+    only_category: Optional[Literal["cab", "food"]] = None
 
 
 class PolicyBreach(BaseModel):
@@ -169,6 +170,7 @@ class Snapshot(BaseModel):
     latency_ms: Optional[int] = None
     input_transcript: Optional[str] = None
     readback_message: Optional[str] = None
+    informational_reply: bool = False
     language: LanguageChoice = "en"
     # Non-breaking operational metadata for console / diagnostics:
     retry_approval_turn_id: Optional[str] = None
@@ -181,6 +183,12 @@ class Snapshot(BaseModel):
     mode: Literal["live", "fallback"] = "fallback"
     turns: list[ConversationTurn] = Field(default_factory=list)
 
+    @property
+    def speech_to_prefetch(self) -> str:
+        if self.informational_reply or self.retry_approval_turn_id:
+            return self.message
+        return self.readback_message or self.message
+
 
 class SessionRecord(BaseModel):
     # A playback acknowledgement is valid only in the process that observed it.
@@ -190,6 +198,7 @@ class SessionRecord(BaseModel):
     quote_version: int = 0
     state: SessionState = "IDLE"
     clarification_field: Optional[str] = None
+    informational_reply: bool = False
     message: str = "Ready for your voice or text request."
     language: LanguageChoice = "en"
     draft_cab: Optional[CabRequestSpec] = None
@@ -281,6 +290,19 @@ _EXPLICIT_DECLINES = frozenset(
     }
 )
 
+_POLITE_HINGLISH_APPROVAL = re.compile(
+    r"(?:(?:yes|haan|han|हाँ|हां|यस) )?(?:(?:please|kripya|प्लीज़?|कृपया) )?"
+    r"(?:(?:confirm|book|कन्फर्म|कंफर्म|बुक) )?"
+    r"(?:kar ?(?:dijiye|deejiye)|कर ?(?:दीजिए|दीजिये))"
+)
+
+_EXPLICIT_ENGLISH_APPROVAL = re.compile(
+    r"(?:(?:yes|ok|okay) )?(?:please )?"
+    r"(?:(?:go ahead and )?(?:confirm|approve|book|place)"
+    r"(?: (?:it|this|that|them|both|(?:the|this|that) (?:booking|order|request)))?|do it)"
+    r"(?: please)?"
+)
+
 
 def normalize_utterance(text: str) -> str:
     """Normalize case, Unicode form, punctuation, and whitespace for approval checks."""
@@ -360,7 +382,11 @@ def classify_approval_utterance(
     norm = normalize_utterance(transcript)
     if not norm:
         return "other"
-    if norm in _EXPLICIT_APPROVALS:
+    if (
+        norm in _EXPLICIT_APPROVALS
+        or _EXPLICIT_ENGLISH_APPROVAL.fullmatch(norm)
+        or _POLITE_HINGLISH_APPROVAL.fullmatch(norm)
+    ):
         return "approve"
     if norm in _EXPLICIT_DECLINES:
         return "decline"
@@ -521,7 +547,7 @@ def evaluate_policy(
 logger = logging.getLogger(__name__)
 
 
-def _compose_readback_message(
+def _compose_quote_summary(
     *,
     cab_quote: Optional[CabQuote],
     food_quote: Optional[FoodQuote],
@@ -547,7 +573,7 @@ def _compose_readback_message(
         if food_quote is not None:
             parts.append(f"{food_quote.summary} {_format_inr(food_quote.total_inr)}")
         body = ", aur ".join(parts)
-        return f"{body}. Total {_format_inr(total_inr)}. Book kar doon?"
+        return f"{body}. Total {_format_inr(total_inr)}."
 
     parts = []
     if cab_quote is not None:
@@ -573,8 +599,7 @@ def _compose_readback_message(
         op_label = "under" if budget.operator == "lt" else "within"
         parts.append(f"combined budget {op_label} {_format_inr(budget.limit_inr)}")
     joined = " and ".join(parts)
-    action = "Shall I book both?" if (cab_quote and food_quote) else "Shall I place this booking?"
-    return f"{joined}. Total {_format_inr(total_inr)}. {action}"
+    return f"{joined}. Total {_format_inr(total_inr)}."
 
 
 def _compose_warning_message(
@@ -784,7 +809,7 @@ class SessionManager:
         pending_food = food if food and not food.order_id else None
         if pending_cab or pending_food:
             record.state = "PARTIAL" if record.committed_expense_ids else "AWAITING_CONFIRMATION"
-            record.message = _compose_readback_message(
+            record.message = _compose_quote_summary(
                 cab_quote=pending_cab, food_quote=pending_food,
                 budget=record.draft_budget, language=record.language,
             )
@@ -1011,9 +1036,15 @@ class SessionManager:
         cab, food = self._pending_quotes(record)
         if cab is None and food is None:
             return None
-        return _compose_readback_message(
+        summary = _compose_quote_summary(
             cab_quote=cab, food_quote=food, budget=record.draft_budget, language=record.language,
         )
+        prompt = (
+            "Book karne ke liye Confirm boliye."
+            if record.language == "hinglish"
+            else "Say Confirm to book."
+        )
+        return f"{summary} {prompt}"
 
     async def build_snapshot(self, session_id: str) -> Snapshot:
         record = self._get_record(session_id)
@@ -1032,6 +1063,7 @@ class SessionManager:
             state=record.state,
             message=record.message,
             readback_message=self._readback_message(record),
+            informational_reply=record.informational_reply,
             total_inr=total_inr,
             tasks=tasks,
             expenses=session_expenses,
@@ -1157,6 +1189,7 @@ class SessionManager:
                 record._armed_at = None
                 record.readback_completed_version = None
             record.message = message
+            record.informational_reply = True
             await self._persist_sessions()
             return await self.build_snapshot(session_id)
 
@@ -1180,6 +1213,7 @@ class SessionManager:
 
             record.language = language
             record.off_topic_count += 1
+            record.informational_reply = True
             if record.off_topic_count == 1:
                 if record.cab_quote is None and record.food_quote is None:
                     record.state = "NEEDS_CLARIFICATION"
@@ -1333,6 +1367,10 @@ class SessionManager:
                 raise ApprovalConflictError(f"Cannot edit a {record.state.lower()} checkout.")
             if self._has_unlogged_receipt(record):
                 raise ApprovalConflictError("Finish recording the approved receipts before editing.")
+            if (request.only_category == "cab" and cab_booked) or (
+                request.only_category == "food" and food_placed
+            ):
+                raise ApprovalConflictError("This item is already booked.")
             for completed, proposed, original in (
                 (cab_booked, request.cab, record.draft_cab),
                 (food_placed, request.food, record.draft_food),
@@ -1343,10 +1381,12 @@ class SessionManager:
                         raise ApprovalConflictError("A completed purchase cannot be edited.")
 
             # Every new quote/edit disarms any prior consent and starts a new quote version.
+            record._armed_at = None
             record.readback_completed_version = None
             record.approved_turn_id = None
             record.approved_version = None
             record.coordinator_decision = None
+            record.informational_reply = False
             record.quote_version += 1
             record.clarification_field = None
 
@@ -1356,8 +1396,19 @@ class SessionManager:
             if any(
                 x is not None
                 for x in (request.cab, request.food, request.budget, request.office_address)
-            ) or request.accept_alternative:
+            ) or request.accept_alternative or request.only_category:
                 record.off_topic_count = 0
+
+            if request.only_category == "food" and not cab_booked:
+                record.draft_cab = None
+                record.cab_quote = None
+                if record.draft_budget and record.draft_budget.scope == "cab":
+                    record.draft_budget = None
+            if request.only_category == "cab" and not food_placed:
+                record.draft_food = None
+                record.food_quote = None
+                if record.draft_budget and record.draft_budget.scope == "food":
+                    record.draft_budget = None
 
             if request.office_address and not any((request.cab, request.food, request.budget)):
                 if not cab_booked:
@@ -1596,7 +1647,7 @@ class SessionManager:
                 )
             else:
                 record.state = "AWAITING_CONFIRMATION"
-                record.message = _compose_readback_message(
+                record.message = _compose_quote_summary(
                     cab_quote=None if cab_booked else record.cab_quote,
                     food_quote=None if food_placed else record.food_quote,
                     budget=budget_spec,

@@ -1,6 +1,6 @@
 import { renderReceiptPanel, stateLabels } from "./receipt-panel.js";
 import { emptyState, icon, money, node } from "./ui.js";
-import { makeHeroField, makeVisualizer } from "./visualizer.js";
+import { makeHeroField, makeVisualizer } from "./visualizer.js?v=7";
 import { clampNoiseGate, createSpeechDetector, gateToStartRms, prepareMicrophone } from "./microphone.js?v=7";
 import { connectLive } from "./live-voice.js";
 
@@ -25,8 +25,8 @@ let settings = null;
 let vertexConfigured = false;
 let online = false;
 let phase = "loading";
+let readingQuote = false;
 let heard = "";
-let askedAnythingElseKey = "";
 let queuedCompletedSpeech = false;
 let speechNumber = 0;
 let playback = null;
@@ -44,7 +44,7 @@ let voiceReplyEnabled = true;
 
 const speechBlobCache = new Map();
 function speechCacheKey(snap, prompt = "") {
-  return [snap.session_id, snap.quote_version, prompt, snap.language, (canRead(snap) && snap.readback_message) || snap.message || ""].join(":");
+  return [snap.session_id, snap.quote_version, prompt, snap.language, (prompt !== "reply" && canRead(snap) && snap.readback_message) || snap.message || ""].join(":");
 }
 function storeSpeechBlob(key, blob) {
   speechBlobCache.delete(key);
@@ -158,7 +158,7 @@ function updateStageCopy() {
   const subtitle = $("#stage-subtitle");
   $("#stage-link").firstChild.textContent = activeSession
     ? "Conversation and request details "
-    : "Type or try a suggestion ";
+    : "Try a suggestion ";
 
   if (phase === "recording") {
     stage.classList.add("recording");
@@ -174,7 +174,7 @@ function updateStageCopy() {
 
   if (phase === "speaking") {
     stage.classList.add("speaking");
-    title.textContent = canRead(current) ? "Reading back your quote" : "Speaking response";
+    title.textContent = readingQuote ? "Reading back your quote" : "Speaking response";
     subtitle.textContent = "Use Stop agent to interrupt the reply.";
     return;
   }
@@ -204,9 +204,11 @@ function updateStageCopy() {
     subtitle.textContent = current.message;
   } else if (canRead(current)) {
     title.textContent = heard ? "Ready for spoken approval" : "Review your quote";
-    subtitle.textContent = heard
-      ? "Tap Speak approval (or the orb) and say “Confirm” or “Haan kar do”."
-      : "Hear the full total aloud before giving spoken approval.";
+    subtitle.textContent = current.informational_reply
+      ? current.message
+      : heard
+        ? "Tap Speak approval (or the orb) and say “Confirm” or “Haan kar do”."
+        : "Hear the full total aloud before giving spoken approval.";
   } else if (current.state === "EXECUTING") {
     stage.classList.add("thinking");
     title.textContent = "Placing your order…";
@@ -301,8 +303,9 @@ function controls() {
   updateStageCopy();
 }
 
-function setPhase(next) {
+function setPhase(next, quoteReadback = false) {
   phase = next;
+  readingQuote = quoteReadback;
   const mode =
     next === "recording"
       ? "listening"
@@ -423,7 +426,6 @@ function clearSession() {
   live?.close();
   live = null;
   heard = "";
-  askedAnythingElseKey = "";
   history = [];
   renderMessages();
   $("#command").value = "";
@@ -442,11 +444,6 @@ function instructions() {
   }
   if (canRead(current) && !vertexConfigured) {
     return "Quote ready. Spoken approval requires a configured Vertex project.";
-  }
-  if (canRead(current)) {
-    return heard
-      ? "Tap the mic, then say “Confirm” or “Haan kar do” to book."
-      : "Hear the full quote aloud before giving spoken approval.";
   }
   if (current.state === "PARTIAL") {
     return "Some approved items need attention. Review the receipts and retry.";
@@ -572,82 +569,25 @@ function stopSpeech(showMessage = true) {
   }
 }
 
-async function speakFollowUpPrompt({ quoteVersion, text, autoListenAfter = false } = {}) {
-  if (phase !== "idle" || !current.session_id || current.quote_version !== quoteVersion) return;
-  const run = ++speechNumber;
+async function speakCurrent({ autoListenAfter = false, prompt = "", forceReadback = false } = {}) {
+  if (phase !== "idle" || !current.session_id) return;
   const key = quoteKey(current);
-  const controller = new AbortController();
-  audioRequest = controller;
-  setPhase("speaking");
-  log("Silky", text);
-  notice("Tell me any changes, or tap Confirm / mic when ready.");
-  try {
-    const promptSnap = { ...current, message: text };
-    const cacheKey = speechCacheKey(promptSnap, "anything_else");
-    let clip = speechBlobCache.get(cacheKey);
-    if (!clip) {
-      const path = sessionUrl(current.session_id);
-      const response = await fetch(
-        path + "/speech?quote_version=" + quoteVersion + "&prompt=anything_else",
-        { signal: controller.signal },
-      );
-      if (run !== speechNumber) return;
-      if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw new Error(error.detail || "Voice playback is unavailable.");
-      }
-      clip = await response.blob();
-      if (run !== speechNumber) return;
-      storeSpeechBlob(cacheKey, clip);
-    }
-    const url = URL.createObjectURL(clip);
-    const player = new Audio(url);
-    playback = { player, url };
-    player.onended = () => {
-      if (run !== speechNumber || quoteKey(current) !== key) return;
-      releaseAudio();
-      const listenAgain =
-        autoListenAfter &&
-        $("#hands-free").checked &&
-        vertexConfigured &&
-        current.state === "AWAITING_CONFIRMATION";
-      if (listenAgain) {
-        autoListenTimer = setTimeout(() => {
-          autoListenTimer = null;
-          if (phase === "idle" && online && $("#hands-free").checked) {
-            startMic({ autoTriggered: true });
-          } else controls();
-        }, 300);
-      }
-      setPhase("idle");
-      notice(instructions());
-    };
-    player.onerror = () => {
-      if (run !== speechNumber) return;
-      releaseAudio();
-      setPhase("idle");
-    };
-    await player.play();
-  } catch (error) {
-    if (run === speechNumber) {
-      releaseAudio();
-      setPhase("idle");
-      notice(error.name === "NotAllowedError" ? instructions() : error.message, error.name !== "NotAllowedError");
+  if (!prompt && canRead(current) && !forceReadback) {
+    if (current.informational_reply) {
+      prompt = "reply";
+    } else if (current.readback_armed && heard === key) {
+      if (current.readback_message?.startsWith(current.message)) return;
+      prompt = "reply";
     }
   }
-}
-
-async function speakCurrent({ autoListenAfter = false, prompt = "" } = {}) {
-  if (phase !== "idle" || !current.session_id) return;
   stopRequested = false;
   releaseAudio();
   const run = ++speechNumber;
-  const key = quoteKey(current);
   const arming = canRead(current) && !prompt;
   const controller = new AbortController();
   audioRequest = controller;
   if (arming) heard = "";
-  setPhase("speaking");
+  setPhase("speaking", arming);
   notice("Preparing spoken reply…");
   try {
     const path = sessionUrl(current.session_id);
@@ -695,7 +635,6 @@ async function speakCurrent({ autoListenAfter = false, prompt = "" } = {}) {
       if (run !== speechNumber || quoteKey(current) !== key) return;
       releaseAudio();
       let listenAgain = false;
-      let askAnythingElse = false;
       try {
         if (arming) {
           const updated = await post(path + "/readback-finished", {
@@ -707,17 +646,8 @@ async function speakCurrent({ autoListenAfter = false, prompt = "" } = {}) {
         }
         notice(instructions());
         const awaitingConfirm = current.state === "AWAITING_CONFIRMATION" && heard === key;
-        if (awaitingConfirm && $("#auto-approval").checked && vertexConfigured) {
+        if (arming && awaitingConfirm && $("#auto-approval").checked && vertexConfigured) {
           listenAgain = autoListenAfter || $("#hands-free").checked;
-        } else if (
-          awaitingConfirm &&
-          !$("#auto-approval").checked &&
-          askedAnythingElseKey !== key &&
-          voiceReplyEnabled &&
-          vertexConfigured
-        ) {
-          askedAnythingElseKey = key;
-          askAnythingElse = true;
         } else {
           listenAgain =
             autoListenAfter &&
@@ -741,19 +671,6 @@ async function speakCurrent({ autoListenAfter = false, prompt = "" } = {}) {
           ) {
             setPhase("idle");
             speakCurrent({ autoListenAfter: false });
-            return;
-          }
-          if (askAnythingElse) {
-            const followUpText =
-              current.language === "hinglish"
-                ? "Confirm karne se pehle kya aap kuch aur add ya change karna chahte hain?"
-                : "Would you like to do anything else, or make any changes before confirming?";
-            setPhase("idle");
-            speakFollowUpPrompt({
-              quoteVersion: snapshot.quote_version,
-              text: followUpText,
-              autoListenAfter,
-            });
             return;
           }
           const isTypingNow =
@@ -791,8 +708,8 @@ async function speakCurrent({ autoListenAfter = false, prompt = "" } = {}) {
   }
 }
 
-$("#read-quote").onclick = () => speakCurrent();
-$("#read-quote-inline").onclick = () => speakCurrent();
+$("#read-quote").onclick = () => speakCurrent({ forceReadback: true });
+$("#read-quote-inline").onclick = () => speakCurrent({ forceReadback: true });
 
 $("#voice-toggle").onclick = () => {
   voiceReplyEnabled = !voiceReplyEnabled;
@@ -968,7 +885,7 @@ async function startMic({ autoTriggered = false } = {}) {
           .catch(() => null)
       : Promise.resolve(null);
   const livePromise =
-    !live?.open && !eligible
+    !live?.open
       ? connectLive(current.session_id, { onSnapshot: handleAsyncExecutionUpdate }).catch(() => null)
       : Promise.resolve(null);
 
@@ -995,7 +912,7 @@ async function startMic({ autoTriggered = false } = {}) {
     };
     capture = captureEntry;
 
-    if (!attachedTurn && !eligible) {
+    if (!attachedTurn) {
       captureEntry.turnPromise = livePromise.then((connection) => {
         if (!connection) return null;
         if (aborted || attempt !== micAttempt) {
@@ -1014,7 +931,8 @@ async function startMic({ autoTriggered = false } = {}) {
         captureEntry.turn = attachedTurn;
         return attachedTurn;
       });
-    } else if (eligible) {
+    }
+    if (eligible) {
       capturePromise.then((cid) => {
         if (!aborted && cid) captureEntry.captureId = cid;
       });
@@ -1025,7 +943,7 @@ async function startMic({ autoTriggered = false } = {}) {
       (pkt) => {
         if (attachedTurn) {
           attachedTurn.packet(pkt);
-        } else if (!aborted && !eligible && pendingPackets.length < 400) {
+        } else if (!aborted && pendingPackets.length < 400) {
           pendingPackets.push(pkt);
         }
       },
@@ -1080,12 +998,13 @@ async function finishMic() {
   let speechPrompt = "";
   try {
     const wav = await device.stop();
-    let turn = cap.turn;
+    const turn = cap.turn || (await cap.turnPromise);
     let captureId = cap.captureId;
     if (!turn && !captureId && cap.capturePromise) {
       captureId = await cap.capturePromise;
     }
     if (!turn) cap.cancelPending?.();
+    if (stopRequested) return;
     let snapshot;
     let transcript;
     if (turn) {
@@ -1137,12 +1056,8 @@ async function finishMic() {
     updateNoiseUi(0);
     setPhase("idle");
   }
-  if (readResponse && !stopRequested) {
-    if (voiceReplyEnabled) {
-      speakCurrent({ autoListenAfter: $("#hands-free").checked, prompt: speechPrompt });
-    } else if (canRead(current)) {
-      notice("Click Hear quote to listen before confirming aloud.");
-    }
+  if (readResponse && voiceReplyEnabled && !stopRequested) {
+    speakCurrent({ autoListenAfter: $("#hands-free").checked, prompt: speechPrompt });
   }
 }
 

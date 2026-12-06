@@ -37,6 +37,7 @@ _NUMBER_WORDS: dict[str, int] = {
     "shunya": 0,
     "one": 1,
     "ek": 1,
+    "एक": 1,
     "two": 2,
     "do": 2,
     "three": 3,
@@ -100,6 +101,8 @@ _HINGLISH_MARKERS = frozenset(
         "ki",
         "kardo",
         "karun",
+        "dijiye",
+        "deejiye",
     }
 )
 
@@ -214,6 +217,11 @@ def build_system_instruction(
         "You are Silky, a fast office operations coordinator assistant. "
         "Mirror the coordinator's English or Hinglish. "
         "Extract all requested purchases in one call to quote_request. "
+        "Questions about an existing item's name, brand, or flavour are information requests. "
+        "Do not call quote_request unless the user requests or changes a purchase. "
+        "When the user says to book only one category, treat it as a quote edit; the server will narrow the request and require a new readback. "
+        "The menu item Cold Drink has no specified brand or flavour. "
+        "For a standalone request for a cold drink, use a headcount of one; ask only if the quantity is unclear. "
         "Apply any self-correction in the same utterance before calling the tool, and preserve unchanged quantities, times, and locations (for example, changing only 'non-veg' to 'veg' keeps the same headcount). "
         "Ignore background conversation. "
         "If the destination, time, or headcount is obscured by noise, leave it unspecified and ask for it. "
@@ -545,12 +553,11 @@ def _extract_cab_spec(
 
 def _extract_headcount(text: str) -> Optional[int]:
     num_pat = (
-        r"(\d+|zero|shunya|one|ek|two|do|three|teen|four|chaar|char|five|paanch|panch|"
+        r"(\d+|zero|shunya|one|ek|एक|two|do|three|teen|four|chaar|char|five|paanch|panch|"
         r"six|chhe|che|cheh|seven|saat|eight|aath|ath|nine|nau|ten|das|eleven|twelve|barah|fifteen|twenty)"
     )
     patterns = [
-        rf"\bfor\s+{num_pat}\s+(?:people|persons|guests|pax|members|folks|log|logon)\b",
-        rf"\b{num_pat}\s+(?:people|persons|guests|pax|members|folks|log|logon|veg|non-veg|veg\s+thalis?|thalis?|biryanis?|combos?|snacks?|snack\s+boxes?|lunches)\b",
+        rf"\b{num_pat}\s+(?:people|persons?|guests|pax|members|folks|log|logon|व्यक्ति|पर्सन|लोगों?|veg|non-veg|veg\s+thalis?|thalis?|biryanis?|combos?|snacks?|snack\s+boxes?|lunches)(?=\W|$)",
         rf"\bfor\s+{num_pat}\b(?!\s*(?:pm|am|a\.m\.|p\.m\.|baje|:|rs|inr|rupees))",
         rf"\b(?:actually|sorry|wait|instead|i\s+mean|nahi)\s+(?:make\s+it\s+)?{num_pat}\b(?!\s*(?:pm|am|a\.m\.|p\.m\.|baje|:|rs|inr|rupees))",
         rf"\bmake\s+it\s+{num_pat}\b(?!\s*(?:pm|am|a\.m\.|p\.m\.|baje|:|rs|inr|rupees))",
@@ -649,6 +656,15 @@ def _extract_food_spec(
     elif any(w in lowered for w in ("lunch", "meal", "dinner", "khana", "food")):
         items_query = "Veg Executive Thali"
 
+    if (
+        headcount is None
+        and items_query == "Cold Drink"
+        and not is_additive
+        and not is_remove
+        and re.search(r"\b(?:a|one|ek)\s+(?:cold\s*drink|soft\s*drink|beverage)\b", lowered)
+    ):
+        headcount = 1
+
     diet_matches: list[tuple[int, str]] = []
     for m in re.finditer(r"\b(non[-\s]?veg|chicken|mutton|veg)\b", lowered):
         tok = m.group(1)
@@ -727,6 +743,33 @@ def _extract_budget(
     return BudgetConstraint(limit_inr=amount, scope=scope, operator=operator)  # type: ignore[arg-type]
 
 
+def _only_requested_category(text: str) -> Optional[Literal["cab", "food"]]:
+    """Recognize explicit scope changes, separate from quantity edits."""
+    norm = normalize_utterance(text)
+    action = r"(?:book(?:ing)?|confirm|order|keep|arrange|बुक|कन्फर्म|कंफर्म|ऑर्डर)"
+    only = r"(?:only|just|sirf|bas|keval|सिर्फ़?|बस|केवल)"
+    if not re.search(rf"(?<!\S){action}(?!\S)", norm) or re.search(
+        r"(?<!\S)(?:also|bhi|भी|not|dont|don t|nahi|nahin|mat|नहीं|मत)(?!\S)", norm
+    ):
+        return None
+
+    cab = r"(?:cab|ride|taxi|कैब|टैक्सी)"
+    food = r"(?:meal|lunch|dinner|food|khana|मील|लंच|डिनर|खाना)"
+    asks_cab = bool(re.search(rf"(?<!\S){cab}(?!\S)", norm))
+    asks_food = bool(re.search(rf"(?<!\S){food}(?!\S)", norm))
+    if asks_cab == asks_food:
+        return None
+    item = cab if asks_cab else food
+    qualifier = r"(?:(?:the|this) |(?:\S+ ){1,4}(?:ka|ki|ke|का|की|के) )?"
+    if re.search(
+        rf"(?<!\S)(?:{only} (?:{action} )?{qualifier}{item}(?!\S)"
+        rf"|{item} (?:only|hi|ही)(?=$| {action}(?!\S)))",
+        norm,
+    ):
+        return "cab" if asks_cab else "food"
+    return None
+
+
 def parse_user_utterance(
     text: str,
     settings: Settings,
@@ -744,6 +787,19 @@ def parse_user_utterance(
 
     lang = detect_language(stripped)
     norm = normalize_utterance(stripped)
+    only_category = _only_requested_category(norm)
+    if only_category == "food":
+        return QuoteRequestInput(
+            only_category=only_category,
+            food=FoodRequestSpec(headcount=_extract_headcount(stripped)),
+            language=lang,
+        )
+    if only_category == "cab":
+        return QuoteRequestInput(
+            only_category=only_category,
+            cab=_extract_cab_spec(stripped, None, has_existing_cab=has_existing_cab) or CabRequestSpec(),
+            language=lang,
+        )
 
     if clarification_field == "limit_inr":
         match = re.fullmatch(r"(?:₹|rs\.?|inr)?\s*([0-9,]+)", stripped, re.IGNORECASE)
@@ -1076,6 +1132,37 @@ _HINDI_CHAT_WORDS = frozenset(
 )
 
 
+def _has_quoted_drink(snapshot: Snapshot) -> bool:
+    return any(task.category == "food" and "cold drink" in task.summary.lower() for task in snapshot.tasks)
+
+
+def _wait_for_quote_transcript(snapshot: Snapshot) -> bool:
+    return snapshot.state in {"AWAITING_CONFIRMATION", "PARTIAL", "POLICY_WARNING"} or (
+        snapshot.state == "NEEDS_CLARIFICATION" and snapshot.quote_version > 0
+    )
+
+
+def _asks_which_drink(text: str, snapshot: Snapshot) -> bool:
+    words = normalize_utterance(text)
+    if re.search(r"\b(?:switch|replace|change|add|remove|instead|mangwa|hata)\b", words):
+        return False
+    asks_type = re.search(
+        r"\b(?:which|what (?:kind|type|drink|cold drink)|brand|flavou?r|kaun ?s[aei])\b|कौन\s*स[ाीे]",
+        words,
+    )
+    asks_named_drink = re.search(r"\b(?:is it|is that|is the drink) (?:a )?(?:coke|pepsi|sprite|cola)\b", words)
+    names_drink = re.search(r"\b(?:drink|beverage|soda|cola|coke|pepsi|sprite)\b", words)
+    refers_to_quoted_drink = _has_quoted_drink(snapshot) and re.search(
+        r"\b(?:(?:which|what) (?:brand|flavou?r)|(?:which one|what kind|what type) is (?:it|that)|(?:brand|flavou?r) kaun ?s[aei])\b",
+        words,
+    )
+    return bool(asks_named_drink or (asks_type and names_drink) or refers_to_quoted_drink)
+
+
+def _use_local_transcript(text: str, snapshot: Snapshot) -> bool:
+    return bool(_only_requested_category(text) or _asks_which_drink(text, snapshot))
+
+
 def _conversational_reply(
     text: str, snap: Snapshot
 ) -> Optional[tuple[str, LanguageChoice]]:
@@ -1351,16 +1438,26 @@ class VoiceOrchestrator:
             "PARTIAL",
         }:
             out = await self.sessions.cancel_session(sid)
+        elif _asks_which_drink(clean_text, snap):
+            language = detect_language(clean_text)
+            reply = (
+                "Menu mein sirf Cold Drink likha hai. Brand ya flavour diya nahi gaya hai."
+                if language == "hinglish"
+                else "The menu lists it as Cold Drink. The vendor hasn't specified a brand or flavour."
+            )
+            out = await self.sessions.reply_conversationally(
+                sid, message=reply, language=language,
+                preserve_readback=True,
+            )
         elif intent == "approve":
             # Typed "Confirm" / "Yes" must NOT book or log expenses (audio-only approval).
+            language = detect_language(clean_text)
+            if snap.readback_armed:
+                prompt = "Confirm bolkar approve karein." if language == "hinglish" else "Give your approval aloud."
+            else:
+                prompt = "Pehle main poora quote suna deti hoon." if language == "hinglish" else "I'll read the full quote first."
             out = (
-                snap.model_copy(
-                    update={
-                        "message": (
-                            f"{snap.message} (Spoken audio confirmation is required after readback to book.)"
-                        )
-                    }
-                )
+                snap.model_copy(update={"message": prompt})
                 if snap.state in {"AWAITING_CONFIRMATION", "PARTIAL"}
                 else snap
             )
@@ -1569,6 +1666,8 @@ class VoiceOrchestrator:
                 )
             ),
         )
+        wait_for_transcript = _wait_for_quote_transcript(await self.sessions.get_snapshot(session_id))
+        deferred_quote: Optional[QuoteRequestInput] = None
         quote_handled = False
         transcript_parts: list[str] = []
         input_finished = False
@@ -1618,15 +1717,18 @@ class VoiceOrchestrator:
                                     req = QuoteRequestInput.model_validate(
                                         call.args or {}
                                     )
-                                    snap = await self.sessions.process_quote_request(
-                                        session_id, req
-                                    )
-                                    quote_handled = True
+                                    if wait_for_transcript:
+                                        deferred_quote = req
+                                        response = {"status": "awaiting_transcript"}
+                                    else:
+                                        snap = await self.sessions.process_quote_request(session_id, req)
+                                        quote_handled = True
+                                        response = snap.model_dump(mode="json")
                                     await live_session.send_tool_response(
                                         function_responses=types.FunctionResponse(
                                             id=call.id,
                                             name=call.name,
-                                            response=snap.model_dump(mode="json"),
+                                            response=response,
                                         )
                                     )
         finally:
@@ -1656,14 +1758,23 @@ class VoiceOrchestrator:
                 state=pre_snap.state,
                 quote_version=pre_snap.quote_version,
             )
-            if (
-                classify_approval_utterance(final_transcript) == "approve"
-                and turn.arrived_after_readback
-            ):
+            intent = classify_approval_utterance(final_transcript)
+            if intent == "approve" and turn.arrived_after_readback:
                 snap = await self.sessions.confirm_session(
                     session_id,
                     quote_version=turn.quote_version,
                     approval_turn_id=turn.turn_id,
+                )
+            elif (
+                deferred_quote is not None
+                and input_finished
+                and intent == "other"
+                and not _use_local_transcript(final_transcript, pre_snap)
+            ):
+                snap = await self.sessions.process_quote_request(session_id, deferred_quote)
+                await self.sessions.record_conversation_turn(
+                    session_id, speaker="agent", channel="voice", text=snap.message,
+                    state=snap.state, quote_version=snap.quote_version, latency_ms=snap.latency_ms,
                 )
             elif input_finished and not quote_handled:
                 snap = await self.handle_text_command(
@@ -1764,7 +1875,6 @@ class VoiceOrchestrator:
                 "payload": {
                     "session_id": session_id,
                     "mode": mode,
-                    "profile": self.settings.coordinator_profile.model_dump(),
                 },
             }
         )
@@ -1775,7 +1885,7 @@ class VoiceOrchestrator:
 
         async def _emit_snapshot(snap: Snapshot) -> None:
             if self.speech is not None and snap.message and snap.state != "IDLE":
-                self.speech.prefetch(snap.message, language=snap.language)
+                self.speech.prefetch(snap.speech_to_prefetch, language=snap.language)
             if not ws_closed:
                 with contextlib.suppress(Exception):
                     await send_json({"type": "snapshot", "payload": snap.model_dump(mode="json")})
@@ -1788,6 +1898,9 @@ class VoiceOrchestrator:
             turn_had_tool = False
             tool_snap: Optional[Snapshot] = None
             pending_text: Optional[str] = None
+            deferred_quote: Optional[QuoteRequestInput] = None
+            server_handled_turn = False
+            finalized_request = False
             while True:
                 yielded_any = False
                 async for event in live_session.receive():
@@ -1800,12 +1913,18 @@ class VoiceOrchestrator:
                             pending_text = None
                             try:
                                 req = QuoteRequestInput.model_validate(call.args or {})
-                                snap = await self.sessions.process_quote_request(
-                                    session_id, req
-                                )
-                                tool_snap = snap
-                                await _emit_snapshot(snap)
-                                resp_payload = snap.model_dump(mode="json")
+                                if server_handled_turn:
+                                    resp_payload = {"status": "handled_by_server"}
+                                elif client_readback and _wait_for_quote_transcript(
+                                    await self.sessions.get_snapshot(session_id)
+                                ):
+                                    deferred_quote = req
+                                    resp_payload = {"status": "awaiting_transcript"}
+                                else:
+                                    snap = await self.sessions.process_quote_request(session_id, req)
+                                    tool_snap = snap
+                                    await _emit_snapshot(snap)
+                                    resp_payload = snap.model_dump(mode="json")
                             except Exception as tool_err:  # noqa: BLE001
                                 resp_payload = {"error": str(tool_err)}
                             await live_session.send_tool_response(
@@ -1820,6 +1939,9 @@ class VoiceOrchestrator:
                     if not sc:
                         continue
                     if sc.interrupted:
+                        deferred_quote = None
+                        server_handled_turn = False
+                        finalized_request = False
                         pending_text = None
                         turn_had_tool = False
                         tool_snap = None
@@ -1860,8 +1982,20 @@ class VoiceOrchestrator:
                                 }
                             )
                             intent = classify_approval_utterance(transcript)
+                            local_reply = client_readback and _use_local_transcript(transcript, pre_snap)
+                            server_handled_turn = local_reply or intent != "other"
+                            finalized_request = not server_handled_turn
+                            if server_handled_turn:
+                                deferred_quote = None
+                                pending_text = None
                             try:
-                                if intent == "approve" and turn.arrived_after_readback:
+                                if local_reply or (
+                                    client_readback and intent == "approve" and not turn.arrived_after_readback
+                                ):
+                                    updated = await self.handle_text_command(
+                                        text=transcript, session_id=session_id, record_user=False, channel="voice"
+                                    )
+                                elif intent == "approve" and turn.arrived_after_readback:
                                     if async_confirm:
                                         updated = await self.sessions.start_confirm_session(
                                             session_id,
@@ -1961,6 +2095,12 @@ class VoiceOrchestrator:
                             ):
                                 await send_bytes(blob.data)
                     if client_readback and sc.turn_complete:
+                        if deferred_quote is not None and finalized_request:
+                            try:
+                                tool_snap = await self.sessions.process_quote_request(session_id, deferred_quote)
+                                await _emit_snapshot(tool_snap)
+                            except (ApprovalConflictError, ValueError) as exc:
+                                await send_json({"type": "error", "payload": {"detail": str(exc)}})
                         if pending_text and not turn_had_tool:
                             with contextlib.suppress(ApprovalConflictError):
                                 updated = await self.handle_text_command(
@@ -1980,6 +2120,9 @@ class VoiceOrchestrator:
                         pending_text = None
                         turn_had_tool = False
                         tool_snap = None
+                        deferred_quote = None
+                        server_handled_turn = False
+                        finalized_request = False
                         await send_json({"type": "turn_complete", "payload": {}})
                     elif sc.turn_complete:
                         if tool_snap is not None:

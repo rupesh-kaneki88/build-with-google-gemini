@@ -12,12 +12,8 @@ export function makeVisualizer(canvas) {
   let smoothedLevel = 0;
   let last = 0;
 
-  const palettes = {
-    idle: ["#6478ea", "#8b7df5", "#51a2ea", "#49c9c4"],
-    listening: ["#2563eb", "#0ea5e9", "#14b8a6", "#38bdf8"],
-    speaking: ["#4f46e5", "#7c3aed", "#0ea5e9", "#2dd4bf"],
-    thinking: ["#6366f1", "#a855f7", "#3b82f6", "#22d3ee"],
-  };
+  const stops = ["#3564c8", "#5189dc", "#608de4", "#8ab6ed"];
+  const speeds = { idle: 0.007, listening: 0.055, thinking: 0.08, speaking: 0.065 };
 
   function draw() {
     const { width: w, height: h } = canvas.getBoundingClientRect();
@@ -30,7 +26,6 @@ export function makeVisualizer(canvas) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const stops = palettes[mode] || palettes.idle;
     const grad = ctx.createLinearGradient(0, 0, w, 0);
     grad.addColorStop(0, stops[0]);
     grad.addColorStop(0.35, stops[1]);
@@ -44,22 +39,21 @@ export function makeVisualizer(canvas) {
           ? 0.52 + Math.sin(phase * 1.9) * 0.14
           : mode === "thinking"
             ? 0.34
-            : 0.16;
+            : 0.31;
 
     const layers = 26;
     for (let layer = 0; layer < layers; layer++) {
       const s = layer / (layers - 1) - 0.5;
       ctx.strokeStyle = grad;
       ctx.lineWidth = layer % 5 === 0 ? 1.4 : 0.8;
-      ctx.globalAlpha = (mode === "idle" ? 0.22 : 0.44) * (1 - Math.abs(s) * 1.3);
+      ctx.globalAlpha = (mode === "idle" ? 0.34 : 0.44) * (1 - Math.abs(s) * 1.3);
       ctx.beginPath();
       const steps = 110;
       for (let i = 0; i <= steps; i++) {
         const t = i / steps;
         const env = Math.pow(Math.sin(Math.PI * t), 1.35);
         const wave =
-          Math.sin(t * 9.5 + phase + s * 2.2) * 0.3 +
-          Math.cos(t * 15.2 - phase * 1.25 + s * 1.5) * 0.15;
+          Math.sin(t * 9.5 + phase + s * 2.2) * 0.3 + Math.cos(t * 15.2 - phase * 1.25 + s * 1.5) * 0.15;
         const y = h * 0.5 + wave * h * 0.44 * energy * env + s * h * 0.12 * env;
         const x = t * w;
         if (i === 0) ctx.moveTo(x, y);
@@ -70,14 +64,15 @@ export function makeVisualizer(canvas) {
     ctx.globalAlpha = 1;
   }
 
+  const shouldAnimate = () => !reduced.matches && !document.hidden && inView;
+
   function tick(now) {
-    if (mode === "idle" || reduced.matches || document.hidden || !inView) {
+    if (!shouldAnimate()) {
       frame = 0;
       return;
     }
     if (now - last > 28) {
-      const speed = mode === "thinking" ? 0.08 : mode === "speaking" ? 0.065 : 0.055;
-      phase += speed + smoothedLevel * 0.12;
+      phase += (speeds[mode] ?? speeds.idle) + smoothedLevel * 0.12;
       smoothedLevel += (targetLevel - smoothedLevel) * 0.28;
       draw();
       last = now;
@@ -88,9 +83,7 @@ export function makeVisualizer(canvas) {
   function update() {
     cancelAnimationFrame(frame);
     draw();
-    if (mode !== "idle" && !reduced.matches && !document.hidden && inView) {
-      frame = requestAnimationFrame(tick);
-    }
+    frame = shouldAnimate() ? requestAnimationFrame(tick) : 0;
   }
 
   if ("IntersectionObserver" in window) {
@@ -125,7 +118,7 @@ export function makeHeroField(canvas, container) {
   if (!ctx || !container) return { setMode() {}, setLevel() {} };
 
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-  const palette = ["#4f67d8", "#6586e8", "#0ea5e9", "#6366f1", "#475569"];
+  const palette = ["#719389", "#94b2a3", "#80a394", "#779e91", "#a8bdb3"];
   const pointer = { x: -9999, y: -9999, vx: 0, vy: 0, active: false, smoothX: 0, smoothY: 0 };
 
   let width = 0;
@@ -161,7 +154,7 @@ export function makeHeroField(canvas, container) {
       for (let c = 0; c < cols; c++) {
         const seed = Math.sin((r + 1) * 12.9898 + (c + 1) * 78.233) * 43758.5453;
         const randA = seed - Math.floor(seed);
-        const randB = (seed * 1.73) - Math.floor(seed * 1.73);
+        const randB = seed * 1.73 - Math.floor(seed * 1.73);
         const homeX = offsetX + c * spacing + (randA - 0.5) * spacing * 0.55;
         const homeY = offsetY + r * spacing + (randB - 0.5) * spacing * 0.55;
         particles.push({
@@ -185,9 +178,9 @@ export function makeHeroField(canvas, container) {
     }
   }
 
-  function step() {
+  function step(now = performance.now()) {
     if (!width || !height) return;
-    clock += mode === "idle" ? 0.014 : 0.024;
+    clock += mode === "idle" ? 0.025 : 0.038;
     smoothedLevel += (targetLevel - smoothedLevel) * 0.22;
 
     if (pointer.active) {
@@ -208,24 +201,39 @@ export function makeHeroField(canvas, container) {
         pointer.smoothY,
         210,
       );
-      aura.addColorStop(0, "rgba(79, 103, 216, 0.09)");
-      aura.addColorStop(0.55, "rgba(14, 165, 233, 0.04)");
-      aura.addColorStop(1, "rgba(14, 165, 233, 0)");
+      aura.addColorStop(0, "rgba(99, 149, 128, 0.14)");
+      aura.addColorStop(0.55, "rgba(146, 185, 167, 0.065)");
+      aura.addColorStop(1, "rgba(146, 185, 167, 0)");
       ctx.fillStyle = aura;
       ctx.fillRect(0, 0, width, height);
     }
 
-    // Advance click/tap ripples.
+    // A diffused highlight replaces the hard stroke at the front of each ripple.
     for (let i = pulses.length - 1; i >= 0; i--) {
-      pulses[i].r += 8.5;
-      pulses[i].alpha *= 0.96;
-      if (pulses[i].alpha < 0.02 || pulses[i].r > Math.max(width, height)) {
+      const pulse = pulses[i];
+      const progress = Math.max(0, Math.min(1, (now - pulse.startedAt) / 720));
+      if (progress >= 1) {
         pulses.splice(i, 1);
+        continue;
       }
+      pulse.r = 20 + 160 * (1 - (1 - progress) ** 2);
+      pulse.alpha = (1 - Math.exp(-progress * 12)) * (1 - progress) ** 1.8;
+      const spread = 24;
+      const halo = ctx.createRadialGradient(pulse.x, pulse.y, 0, pulse.x, pulse.y, pulse.r + spread);
+      halo.addColorStop(Math.max(0, (pulse.r - spread) / (pulse.r + spread)), "rgba(87, 141, 119, 0)");
+      halo.addColorStop(pulse.r / (pulse.r + spread), `rgba(87, 141, 119, ${pulse.alpha * 0.19})`);
+      halo.addColorStop(1, "rgba(87, 141, 119, 0)");
+      ctx.fillStyle = halo;
+      ctx.fillRect(
+        pulse.x - pulse.r - spread,
+        pulse.y - pulse.r - spread,
+        (pulse.r + spread) * 2,
+        (pulse.r + spread) * 2,
+      );
     }
 
     const orbX = width * 0.5;
-    const orbY = height * 0.34;
+    const orbY = height * 0.24;
     const voiceEnergy =
       mode === "listening"
         ? Math.min(1, smoothedLevel * 5.2)
@@ -319,12 +327,17 @@ export function makeHeroField(canvas, container) {
     ctx.globalAlpha = 1;
   }
 
-  function loop() {
+  let lastFrame = 0;
+
+  function loop(now) {
     if (reduced.matches || document.hidden || !inView) {
       frame = 0;
       return;
     }
-    step();
+    if (now - lastFrame >= (pulses.length ? 8 : 32)) {
+      step(now);
+      lastFrame = now;
+    }
     frame = requestAnimationFrame(loop);
   }
 
@@ -345,6 +358,7 @@ export function makeHeroField(canvas, container) {
   }
 
   container.addEventListener("pointermove", (event) => {
+    if (reduced.matches || event.pointerType === "touch") return;
     const rect = container.getBoundingClientRect();
     const nx = event.clientX - rect.left;
     const ny = event.clientY - rect.top;
@@ -367,11 +381,13 @@ export function makeHeroField(canvas, container) {
   container.addEventListener("pointerdown", (event) => {
     if (reduced.matches) return;
     const rect = container.getBoundingClientRect();
+    if (pulses.length >= 4) pulses.shift();
     pulses.push({
       x: event.clientX - rect.left,
       y: event.clientY - rect.top,
-      r: 12,
-      alpha: 0.9,
+      startedAt: performance.now(),
+      r: 20,
+      alpha: 0,
     });
   });
 

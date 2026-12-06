@@ -3,13 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0f172a" />
+    <meta name="theme-color" content="#f8fbfa" />
     <title>Silky · A smooth operator</title>
     <link rel="icon" href="/assets/mark.svg" type="image/svg+xml" />
     <link rel="preload" href="/assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/fonts.css" />
     <link rel="stylesheet" href="/receipt-panel.css?v=6" />
-    <link rel="stylesheet" href="/styles.css?v=6" />
+    <link rel="stylesheet" href="/styles.css?v=11" />
   </head>
   <body>
     <a class="skip" href="#main">Skip to voice agent</a>
@@ -17,11 +17,7 @@
     <header class="topbar">
       <div class="topbar-inner">
         <a class="brand" href="/" aria-label="Silky home">
-          <img src="/assets/mark.svg" alt="" width="32" height="32" />
-          <span class="brand-wordmark">
-            <span class="brand-name">Silky</span>
-            <span class="brand-tagline">A smooth operator</span>
-          </span>
+          <span class="brand-name">Silk<span class="brand-accent">y</span></span>
         </a>
 
         <div class="top-actions">
@@ -35,15 +31,9 @@
           >
             <span>Voice reply on</span>
           </button>
-          <button class="btn ghost sm" data-dialog="policy" type="button">
-            Spend policy
-          </button>
-          <button class="btn ghost sm" id="new-session" type="button">
-            New chat
-          </button>
-          <a class="btn secondary sm" href="/dashboard/">
-            Coordinator dashboard
-          </a>
+          <button class="btn ghost sm" data-dialog="policy" type="button">Spend policy</button>
+          <button class="btn ghost sm" id="new-session" type="button">New chat</button>
+          <a class="btn secondary sm dashboard-link" href="/dashboard/">Coordinator dashboard</a>
         </div>
       </div>
     </header>
@@ -81,12 +71,32 @@
               <i data-icon="audio"></i><span>Hear quote</span>
             </button>
           </div>
-          <div class="listen-toggles">
-            <div id="office-setup-actions" class="stage-meta" hidden>
+          <div id="office-setup-actions" class="stage-meta" hidden>
             <a class="btn primary" href="/dashboard/#office-settings">Open office settings</a>
             <button class="btn secondary" id="resume-request" type="button">Resume request</button>
           </div>
-          <label class="listen-option">
+
+          <div class="type-alternative">
+            <div class="input-divider" aria-hidden="true"><span>or</span></div>
+            <form id="composer" class="prompt-bar" autocomplete="off">
+              <div class="prompt-shell">
+                <input
+                  id="command"
+                  required
+                  maxlength="2000"
+                  placeholder="Type a request…"
+                  aria-label="Type your request"
+                />
+                <button type="button" class="btn ghost sm" id="dictate" hidden>Dictate</button>
+                <button class="btn primary sm" type="submit" id="send-btn">
+                  <i data-icon="send"></i><span>Send</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="listen-toggles">
+            <label class="listen-option">
               <input type="checkbox" id="hands-free" checked />
               <span>Hands-free conversation</span>
             </label>
@@ -95,7 +105,7 @@
               title="Automatically listen for your spoken confirmation after reading a quote aloud"
             >
               <input type="checkbox" id="auto-approval" checked />
-              <span>Auto voice approval</span>
+              <span>Listen for confirmation</span>
             </label>
           </div>
           <div class="noise-control" title="Raise this threshold to ignore stronger background noise">
@@ -117,7 +127,7 @@
           </div>
           <div id="feedback" class="stage-notice" role="status"></div>
           <a class="stage-link" href="#request-tools" id="stage-link"
-            >Type or try a suggestion <span aria-hidden="true">↓</span></a
+            >Try a suggestion <span aria-hidden="true">↓</span></a
           >
         </div>
       </section>
@@ -188,22 +198,6 @@
           </div>
         </section>
 
-        <form id="composer" class="prompt-bar" autocomplete="off">
-          <div class="prompt-shell">
-            <input
-              id="command"
-              required
-              maxlength="2000"
-              placeholder="Type a request…"
-              aria-label="Type your request"
-            />
-            <button type="button" class="btn ghost sm" id="dictate" hidden>Dictate</button>
-            <button class="btn primary sm" type="submit" id="send-btn">
-              <i data-icon="send"></i><span>Send</span>
-            </button>
-          </div>
-        </form>
-
         <section
           class="workspace-live"
           id="workspace-live"
@@ -269,8 +263,22 @@
     </main>
 
     <footer class="agent-footer">
-      <span>Sandbox bookings</span>
-      <button class="link-btn" data-dialog="guide" type="button">How spoken approval works</button>
+      <div class="footer-inner">
+        <p class="footer-tagline">A smooth <span>operator.</span></p>
+        <p class="footer-credit">
+          Built by <a href="https://www.linkedin.com/in/rupesh-chavan-926409154/">Rupesh Chavan</a>
+        </p>
+        <div class="footer-bottom">
+          <a class="brand footer-brand" href="/" aria-label="Silky home"
+            ><span class="brand-name">Silk<span class="brand-accent">y</span></span></a
+          >
+          <span class="footer-bookings">Sandbox bookings</span>
+          <nav aria-label="Footer">
+            <button class="link-btn" data-dialog="guide" type="button">How spoken approval works</button>
+            <a href="/dashboard/">Coordinator dashboard</a>
+          </nav>
+        </div>
+      </div>
     </footer>
 
     <dialog id="dialog" aria-labelledby="dialog-title">
@@ -285,6 +293,6 @@
     </dialog>
 
     <noscript>Enable JavaScript to use the Silky voice agent.</noscript>
-    <script type="module" src="/app.js?v=7"></script>
+    <script type="module" src="/app.js?v=15"></script>
   </body>
 </html>

@@ -175,13 +175,10 @@ class SpeechService:
 
         audio = await asyncio.shield(task)
         elapsed_ms = round((time.perf_counter() - started) * 1000)
-        logger.info(
-            "Vertex TTS %dB in %dms (lang=%s, shared=%s)",
-            len(audio),
-            elapsed_ms,
-            language,
-            cache_hit,
-        )
+        if cache_hit:
+            logger.debug("Reused in-flight TTS for %s after %dms", language, elapsed_ms)
+        else:
+            logger.info("Vertex TTS %dB in %dms (lang=%s)", len(audio), elapsed_ms, language)
         return audio
 
     def prefetch(self, message: str, *, language: str = "en") -> None:

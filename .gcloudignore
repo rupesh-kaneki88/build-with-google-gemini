@@ -1,0 +1,13 @@
+# Upload the same application files that the Docker build needs.
+*
+!/.dockerignore
+!/Dockerfile
+!/requirements.txt
+!/backend/
+!/backend/**
+!/frontend/
+!/frontend/**
+
+# Keep local data and credentials out of the source archive.
+#!include:.gitignore
+/.env.example

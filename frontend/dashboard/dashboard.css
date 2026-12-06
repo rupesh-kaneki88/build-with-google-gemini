@@ -1,13 +1,13 @@
 :root {
-  --bg: #f6f8fc;
+  --bg: #f8fbfa;
   --surface: #ffffff;
-  --ink: #0f172a;
-  --ink-soft: #334155;
-  --muted: #64748b;
-  --line: #e2e8f0;
-  --line-strong: #cbd5e1;
-  --accent: #3b5bdb;
-  --accent-soft: #eef2ff;
+  --ink: #192c26;
+  --ink-soft: #394e46;
+  --muted: #536961;
+  --line: #dce8e2;
+  --line-strong: #c4d8cf;
+  --accent: #3a6c5a;
+  --accent-soft: #e9f2ed;
   --success: #15803d;
   --success-soft: #dcfce7;
   --amber: #b45309;
@@ -30,7 +30,7 @@ body {
   margin: 0;
   min-height: 100dvh;
   background:
-    radial-gradient(50rem 26rem at 15% -5rem, rgba(59, 91, 219, 0.08), transparent 65%),
+    radial-gradient(50rem 26rem at 15% -5rem, rgba(58, 108, 90, 0.08), transparent 65%),
     var(--bg);
 }
 
@@ -50,7 +50,7 @@ button:disabled {
 }
 
 :focus-visible {
-  outline: 3px solid #2563eb;
+  outline: 3px solid #3a6c5a;
   outline-offset: 2px;
 }
 
@@ -77,7 +77,7 @@ svg.icon {
   top: 0;
   z-index: 10;
   backdrop-filter: blur(12px);
-  background: rgba(246, 248, 252, 0.85);
+  background: rgba(248, 251, 250, 0.85);
   border-bottom: 1px solid var(--line);
 }
 
@@ -106,6 +106,10 @@ svg.icon {
   color: var(--ink);
 }
 
+.brand-accent {
+  color: var(--accent);
+}
+
 .brand-name {
   font-family: var(--wordmark-font);
   font-size: 1.34rem;
@@ -118,7 +122,7 @@ svg.icon {
   font-weight: 650;
   padding: 4px 10px;
   border-radius: 999px;
-  background: #0f172a;
+  background: #192c26;
   color: #f8fafc;
 }
 
@@ -147,9 +151,9 @@ svg.icon {
 }
 
 .btn.primary {
-  background: linear-gradient(135deg, #3b5bdb 0%, #4f46e5 100%);
+  background: linear-gradient(135deg, #3a6c5a 0%, #345e50 100%);
   color: #fff;
-  box-shadow: 0 8px 20px rgba(59, 91, 219, 0.22);
+  box-shadow: 0 8px 20px rgba(58, 108, 90, 0.22);
 }
 
 .btn.secondary {
@@ -187,7 +191,7 @@ svg.icon {
   border: 1px solid var(--line);
   border-radius: 20px;
   padding: 30px 26px;
-  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 18px 40px rgba(25, 48, 39, 0.08);
   display: grid;
   gap: 14px;
 }
@@ -227,7 +231,7 @@ svg.icon {
 
 .password-row:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(59, 91, 219, 0.12);
+  box-shadow: 0 0 0 3px rgba(58, 108, 90, 0.12);
 }
 
 .password-row input {
@@ -310,7 +314,7 @@ svg.icon {
   padding: 18px;
   display: grid;
   gap: 6px;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
+  box-shadow: 0 2px 8px rgba(25, 48, 39, 0.03);
 }
 
 .kpi-label {
@@ -338,7 +342,7 @@ svg.icon {
   border: 1px solid var(--line);
   border-radius: 18px;
   overflow: hidden;
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+  box-shadow: 0 2px 10px rgba(25, 48, 39, 0.04);
 }
 
 .panel-head {
@@ -390,7 +394,7 @@ svg.icon {
 .pill.active {
   background: #fff;
   color: var(--ink);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 1px 3px rgba(25, 48, 39, 0.08);
 }
 
 .search-input {
@@ -569,8 +573,8 @@ td.num {
   background: #fff;
 }
 .office-field input:focus {
-  outline: 2px solid rgba(59, 91, 219, 0.25);
-  border-color: #3b5bdb;
+  outline: 2px solid rgba(58, 108, 90, 0.25);
+  border-color: #3a6c5a;
 }
 .office-actions {
   grid-column: 1 / -1;
@@ -718,7 +722,7 @@ td.num {
   background: #fff;
 }
 .transcript-turn.user {
-  border-left: 3px solid #3b5bdb;
+  border-left: 3px solid #3a6c5a;
 }
 .transcript-turn.agent {
   border-left: 3px solid var(--success);
@@ -783,7 +787,7 @@ td.num {
 }
 
 #request-review::backdrop {
-  background: #0f172a80;
+  background: #192c2680;
 }
 
 #request-review li + li {
