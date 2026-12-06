@@ -22,6 +22,7 @@ __pycache__/
 
 # Runtime data
 expenses.json
+.speakonce_sessions.json
 *.log
 
 # Frontend dependencies and local editor files

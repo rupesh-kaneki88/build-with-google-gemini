@@ -1,39 +1,192 @@
 .preview {
+  font:
+    1rem/1.5 var(--body-font);
+  background: #f5f7fa;
+  color: #1b2538;
   margin: 0;
-  color: #202b35;
-  background: #f6f8fa;
-  font: 1rem/1.5 system-ui, sans-serif;
 }
-
 .preview main {
-  max-width: 48rem;
+  max-width: 50rem;
   margin: 2rem auto;
   padding: 0 1rem;
 }
-
 .preview select {
-  margin-inline-start: 0.5rem;
-  padding: 0.35rem;
   font: inherit;
+  padding: 0.35rem;
 }
-
 .preview pre {
+  overflow: auto;
+}
+.preview #receipt-panel {
+  background: white;
+  border: 1px solid #dce3ec;
+  border-radius: 12px;
+  padding: 1rem;
+  margin: 1rem 0;
+}
+.preview svg.icon {
+  width: 20px;
+  height: 20px;
+}
+.preview .empty {
+  text-align: center;
+  padding: 1em;
+}
+.preview .empty strong {
+  display: block;
+}
+.task {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 16px;
+  padding: 13px 0;
+  border-bottom: 1px solid #e4e9f0;
+}
+.task .tile {
+  width: 33px;
+  height: 33px;
+}
+.task-info {
+  flex: 1;
+  min-width: 0;
+}
+.task-info strong,
+.task-cost strong {
+  display: block;
+  font-size: 0.78rem;
+}
+.task-info small,
+.task-cost small {
+  display: block;
+  color: #57667b;
+  font-size: 0.71rem;
+  margin-top: 4px;
+  line-height: 1.5;
+}
+.task-cost {
+  text-align: right;
+}
+.task-cost small {
+  text-transform: capitalize;
+}
+.total {
+  padding: 13px 16px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.total strong {
+  font-size: 1.1rem;
+}
+.table-scroll {
   overflow-x: auto;
 }
-
-#receipt-panel {
-  margin-block: 1rem;
-  padding: 1rem 1.25rem;
-  background: white;
-  border: 1px solid #cbd4dc;
-  border-radius: 0.5rem;
+.table-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  white-space: nowrap;
 }
-
-#receipt-panel h2 {
-  margin: 0;
-  font-size: 1.25rem;
+.table-scroll th {
+  background: #f8f9fb;
+  color: #546278;
+  font-size: 0.67rem;
+  font-weight: 600;
+  padding: 10px 16px;
+  border-bottom: 1px solid #e5e9ef;
 }
-
-#receipt-panel h2::first-letter {
-  text-transform: uppercase;
+.table-scroll td {
+  padding: 12px 16px;
+  border-bottom: 1px solid #e5e9ef;
+  font-size: 0.78rem;
+}
+.table-scroll td:nth-child(2) {
+  text-transform: capitalize;
+}
+.table-scroll td:nth-child(4) {
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
+.receipt-id {
+  display: inline-block;
+  max-width: 14ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  font-family: monospace;
+}
+.verified {
+  color: #236145;
+  background: #e6f5ed;
+  padding: 3px 6px;
+  border-radius: 4px;
+  font-size: 0.67rem;
+}
+.ledger-empty {
+  padding: 21px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: #59687e;
+  font-size: 0.76rem;
+}
+.ledger-empty svg.icon {
+  width: 15px;
+  height: 15px;
+}
+.breaches,
+.sheet-error {
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: #794809;
+  background: #fff5df;
+  padding: 10px 12px 10px 26px;
+  margin: 0 16px 12px;
+  border-radius: 6px;
+}
+.receipt-details summary {
+  cursor: pointer;
+  color: #34488f;
+  min-height: 26px;
+  padding: 4px 0;
+}
+.receipt-details summary:hover .receipt-id {
+  text-decoration: underline;
+}
+.receipt-meta {
+  display: grid;
+  gap: 5px;
+  max-width: 23ch;
+  margin: 5px 0;
+  color: #4a586e;
+  font-size: 0.72rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.task-receipt {
+  display: block;
+  color: #586780;
+  font-size: 0.69rem;
+  margin-top: 4px;
+  max-width: 18ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.table-scroll:focus-visible {
+  outline-offset: -3px;
+}
+@media (max-width: 620px) {
+  .table-scroll td,
+  .table-scroll th {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .task-receipt {
+    font-size: 0.65rem;
+  }
 }

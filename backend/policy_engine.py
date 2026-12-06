@@ -1,0 +1,1423 @@
+"""Office spend policy validation, approval guardrails, and atomic session journal."""
+
+import asyncio
+import contextlib
+import hashlib
+from datetime import datetime
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from typing import Any, Callable, Coroutine, Literal, Optional
+import unicodedata
+import uuid
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+
+from backend.config import BudgetCaps, Settings
+from backend.tools.ledger_tool import (
+    get_all_expenses,
+    log_expense,
+    mirror_expenses_to_sheet,
+)
+from backend.tools.mobility_tool import CabQuote, book_cab, format_spoken_time, get_cab_quote
+from backend.tools.ondc_food_tool import (
+    MENU_ITEMS,
+    FoodQuote,
+    get_food_quote,
+    place_food_order,
+)
+
+SessionState = Literal[
+    "IDLE",
+    "NEEDS_CLARIFICATION",
+    "POLICY_WARNING",
+    "AWAITING_CONFIRMATION",
+    "EXECUTING",
+    "COMPLETED",
+    "PARTIAL",
+    "CANCELLED",
+]
+BudgetScope = Optional[Literal["cab", "food", "total", "unclear"]]
+BudgetOperator = Literal["lt", "lte"]
+LanguageChoice = Literal["en", "hinglish"]
+
+
+class SessionNotFoundError(KeyError):
+    """Raised when an unknown session ID is requested."""
+
+
+class ApprovalConflictError(RuntimeError):
+    """Raised when confirmation is stale, unarmed, or lacks fresh audio approval."""
+
+
+class CabRequestSpec(BaseModel):
+    pickup: Optional[str] = None
+    drop: Optional[str] = None
+    pickup_time: Optional[str] = None
+    cab_type: str = "Prime Sedan"
+    passenger_name: str = "Guest"
+
+
+class FoodRequestSpec(BaseModel):
+    items_query: Optional[str] = None
+    headcount: Optional[int] = None
+    dietary: str = "veg"
+    delivery_location: Optional[str] = None
+
+
+class BudgetConstraint(BaseModel):
+    limit_inr: Optional[int] = None
+    scope: BudgetScope = None
+    operator: BudgetOperator = "lte"
+
+
+class QuoteRequestInput(BaseModel):
+    """Structured read-only quote request aligned with the single model tool."""
+
+    cab: Optional[CabRequestSpec] = None
+    food: Optional[FoodRequestSpec] = None
+    budget: Optional[BudgetConstraint] = None
+    language: Optional[LanguageChoice] = None
+    accept_alternative: bool = False
+
+
+class PolicyBreach(BaseModel):
+    rule_id: str
+    category: Literal["cab", "food", "total"]
+    cap_inr: int
+    actual_inr: int
+    excess_inr: int
+    per_head_cap_inr: Optional[int] = None
+    per_head_actual_inr: Optional[int] = None
+    detail: str
+
+
+class AlternativeOffer(BaseModel):
+    items_query: str = "Office Combo"
+    headcount: int
+    unit_price_inr: int
+    total_inr: int
+    summary: str
+
+
+class ObservedAudioTurn(BaseModel):
+    turn_id: str
+    transcript: str
+    quote_version: int
+    arrived_after_readback: bool
+    created_at: str
+
+
+class SnapshotTask(BaseModel):
+    category: Literal["cab", "food"]
+    vendor: str
+    summary: str
+    amount_inr: int
+    status: str
+    receipt_id: Optional[str] = None
+
+
+class Snapshot(BaseModel):
+    """UI & API response snapshot matching dashboard-fixtures.json."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: str
+    quote_version: int
+    state: SessionState
+    message: str
+    total_inr: int
+    tasks: list[SnapshotTask] = Field(default_factory=list)
+    expenses: list[dict[str, Any]] = Field(default_factory=list)
+    latency_ms: Optional[int] = None
+    input_transcript: Optional[str] = None
+    language: LanguageChoice = "en"
+    # Non-breaking operational metadata for console / diagnostics:
+    retry_approval_turn_id: Optional[str] = None
+    readback_armed: bool = False
+    clarification_field: Optional[str] = None
+    alternative: Optional[AlternativeOffer] = None
+    policy_breaches: list[PolicyBreach] = Field(default_factory=list)
+    sheet_sync_error: Optional[str] = None
+    mode: Literal["live", "fallback"] = "fallback"
+
+
+class SessionRecord(BaseModel):
+    # A playback acknowledgement is valid only in the process that observed it.
+    _armed_at: Optional[float] = PrivateAttr(default=None)
+    _wav_capture: Optional[tuple[str, float]] = PrivateAttr(default=None)
+    session_id: str
+    quote_version: int = 0
+    state: SessionState = "IDLE"
+    clarification_field: Optional[str] = None
+    message: str = "Ready for your voice or text request."
+    language: LanguageChoice = "en"
+    draft_cab: Optional[CabRequestSpec] = None
+    draft_food: Optional[FoodRequestSpec] = None
+    draft_budget: Optional[BudgetConstraint] = None
+    cab_quote: Optional[CabQuote] = None
+    food_quote: Optional[FoodQuote] = None
+    alternative: Optional[AlternativeOffer] = None
+    policy_breaches: list[PolicyBreach] = Field(default_factory=list)
+    readback_completed_version: Optional[int] = None
+    observed_audio_turns: dict[str, ObservedAudioTurn] = Field(default_factory=dict)
+    approved_turn_id: Optional[str] = None
+    approved_version: Optional[int] = None
+    off_topic_count: int = 0
+    committed_expense_ids: list[str] = Field(default_factory=list)
+    sheet_sync_error: Optional[str] = None
+    latency_ms: Optional[int] = None
+    mode: Literal["live", "fallback"] = "fallback"
+
+
+_EXPLICIT_APPROVALS = frozenset(
+    {
+        "confirm",
+        "yes",
+        "yes confirm",
+        "yes please",
+        "confirm both",
+        "approve",
+        "approved",
+        "book",
+        "book it",
+        "book both",
+        "place it",
+        "go ahead",
+        "proceed",
+        "ok",
+        "okay",
+        "ok confirm",
+        "ok book it",
+        "haan",
+        "han",
+        "haanji",
+        "hanji",
+        "haan kar do",
+        "han kar do",
+        "haan kardo",
+        "haan book kar do",
+        "haan book kardo",
+        "kar do",
+        "kardo",
+        "book kar do",
+        "book kardo",
+        "theek hai",
+        "thik hai",
+        "हाँ",
+        "हाँ जी",
+        "हाँ कर दो",
+        "हाँ बुक कर दो",
+        "कर दो",
+        "बुक कर दो",
+        "ठीक है",
+    }
+)
+
+_EXPLICIT_DECLINES = frozenset(
+    {
+        "no",
+        "nope",
+        "cancel",
+        "cancel it",
+        "cancel karo",
+        "nahi",
+        "nahin",
+        "na",
+        "nahi cancel karo",
+        "mat karo",
+        "dont",
+        "don't",
+        "stop",
+        "reject",
+        "abort",
+        "नहीं",
+        "नहीं कैंसल करो",
+        "कैंसल",
+        "कैंसल करो",
+        "मत करो",
+    }
+)
+
+
+def normalize_utterance(text: str) -> str:
+    """Normalize case, Unicode form, punctuation, and whitespace for approval checks."""
+    normalized = unicodedata.normalize("NFC", text or "").lower().strip()
+    cleaned = re.sub(r"[.,!?;:\"'`~()\[\]{}<>।|/\\-]+", " ", normalized)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def classify_approval_utterance(
+    transcript: str,
+) -> Literal["approve", "decline", "other"]:
+    """Classify an utterance as explicit approval, explicit decline, or edit/other."""
+    norm = normalize_utterance(transcript)
+    if not norm:
+        return "other"
+    if norm in _EXPLICIT_APPROVALS:
+        return "approve"
+    if norm in _EXPLICIT_DECLINES:
+        return "decline"
+    return "other"
+
+
+def _format_inr(amount_inr: int) -> str:
+    return f"₹{amount_inr:,}"
+
+
+def _now_ist(tz_name: str = "Asia/Kolkata") -> str:
+    return datetime.now(ZoneInfo(tz_name)).replace(microsecond=0).isoformat()
+
+
+def evaluate_policy(
+    *,
+    cab_quote: Optional[CabQuote],
+    food_quote: Optional[FoodQuote],
+    budget: Optional[BudgetConstraint],
+    caps: BudgetCaps,
+) -> tuple[list[PolicyBreach], Optional[AlternativeOffer]]:
+    """Evaluate office policy caps and user limits using exact integer paise math."""
+    breaches: list[PolicyBreach] = []
+    alternative: Optional[AlternativeOffer] = None
+
+    cab_paise = cab_quote.fare_inr * 100 if cab_quote else 0
+    food_paise = food_quote.total_inr * 100 if food_quote else 0
+    total_paise = cab_paise + food_paise
+
+    if cab_quote is not None:
+        cab_cap_paise = caps.cab_inr * 100
+        if cab_paise > cab_cap_paise:
+            breaches.append(
+                PolicyBreach(
+                    rule_id="C1",
+                    category="cab",
+                    cap_inr=caps.cab_inr,
+                    actual_inr=cab_quote.fare_inr,
+                    excess_inr=(cab_paise - cab_cap_paise) // 100,
+                    detail=f"Cab ₹{cab_quote.fare_inr:,} exceeds ₹{caps.cab_inr:,} cap.",
+                )
+            )
+
+    if food_quote is not None:
+        meal_cap_paise = caps.meal_inr * 100
+        if food_paise > meal_cap_paise:
+            breaches.append(
+                PolicyBreach(
+                    rule_id="M1",
+                    category="food",
+                    cap_inr=caps.meal_inr,
+                    actual_inr=food_quote.total_inr,
+                    excess_inr=(food_paise - meal_cap_paise) // 100,
+                    detail=(
+                        f"Meal {_format_inr(food_quote.total_inr)} exceeds "
+                        f"{_format_inr(caps.meal_inr)} cap by "
+                        f"{_format_inr((food_paise - meal_cap_paise) // 100)}."
+                    ),
+                )
+            )
+
+        per_head_cap_paise = caps.per_head_inr * 100
+        max_food_for_headcount_paise = per_head_cap_paise * food_quote.headcount
+        if food_paise > max_food_for_headcount_paise:
+            actual_per_head = food_quote.total_inr // food_quote.headcount
+            breaches.append(
+                PolicyBreach(
+                    rule_id="M2",
+                    category="food",
+                    cap_inr=caps.per_head_inr * food_quote.headcount,
+                    actual_inr=food_quote.total_inr,
+                    excess_inr=(food_paise - max_food_for_headcount_paise) // 100,
+                    per_head_cap_inr=caps.per_head_inr,
+                    per_head_actual_inr=actual_per_head,
+                    detail=(
+                        f"Per-person spend {_format_inr(actual_per_head)} exceeds "
+                        f"{_format_inr(caps.per_head_inr)} cap by "
+                        f"{_format_inr(actual_per_head - caps.per_head_inr)}."
+                    ),
+                )
+            )
+
+    if budget is not None and budget.limit_inr is not None:
+        limit_paise = budget.limit_inr * 100
+        scope = budget.scope
+        if scope is None:
+            if cab_quote is not None and food_quote is None:
+                scope = "cab"
+            elif food_quote is not None and cab_quote is None:
+                scope = "food"
+            elif cab_quote is not None and food_quote is not None:
+                scope = "total"
+
+        if scope in {"cab", "food", "total"}:
+            target_paise = (
+                cab_paise
+                if scope == "cab"
+                else (food_paise if scope == "food" else total_paise)
+            )
+            passes = (
+                target_paise < limit_paise
+                if budget.operator == "lt"
+                else target_paise <= limit_paise
+            )
+            if not passes:
+                target_inr = target_paise // 100
+                op_word = "under" if budget.operator == "lt" else "within"
+                breaches.append(
+                    PolicyBreach(
+                        rule_id="U1",
+                        category=scope,
+                        cap_inr=budget.limit_inr,
+                        actual_inr=target_inr,
+                        excess_inr=max(0, target_inr - budget.limit_inr),
+                        detail=(
+                            f"{scope.capitalize()} total {_format_inr(target_inr)} is not "
+                            f"{op_word} your {_format_inr(budget.limit_inr)} limit."
+                        ),
+                    )
+                )
+
+    food_breached = any(b.category in {"food", "total"} for b in breaches)
+    if food_quote is not None and food_breached:
+        combo = MENU_ITEMS["office_combo"]
+        alt_food_paise = combo.unit_price_inr * food_quote.headcount * 100
+        alt_total_paise = cab_paise + alt_food_paise
+        fits_m1 = alt_food_paise <= caps.meal_inr * 100
+        fits_m2 = alt_food_paise <= caps.per_head_inr * 100 * food_quote.headcount
+        fits_user = True
+        if budget is not None and budget.limit_inr is not None:
+            limit_paise = budget.limit_inr * 100
+            if budget.scope == "food" or (budget.scope is None and cab_quote is None):
+                fits_user = (
+                    alt_food_paise < limit_paise
+                    if budget.operator == "lt"
+                    else alt_food_paise <= limit_paise
+                )
+            elif budget.scope == "total" or (budget.scope is None and cab_quote is not None):
+                fits_user = (
+                    alt_total_paise < limit_paise
+                    if budget.operator == "lt"
+                    else alt_total_paise <= limit_paise
+                )
+        already_combo = food_quote.item_key == combo.item_key
+        if fits_m1 and fits_m2 and fits_user and not already_combo:
+            alt_total_inr = combo.unit_price_inr * food_quote.headcount
+            alternative = AlternativeOffer(
+                items_query=combo.display_name,
+                headcount=food_quote.headcount,
+                unit_price_inr=combo.unit_price_inr,
+                total_inr=alt_total_inr,
+                summary=f"{food_quote.headcount} × {combo.display_name}",
+            )
+
+    return breaches, alternative
+
+
+logger = logging.getLogger(__name__)
+
+
+def _compose_readback_message(
+    *,
+    cab_quote: Optional[CabQuote],
+    food_quote: Optional[FoodQuote],
+    budget: Optional[BudgetConstraint],
+    language: LanguageChoice,
+) -> str:
+    total_inr = (cab_quote.fare_inr if cab_quote else 0) + (
+        food_quote.total_inr if food_quote else 0
+    )
+
+    if language == "hinglish":
+        parts: list[str] = []
+        if cab_quote is not None:
+            parts.append(
+                f"{cab_quote.pickup} se {cab_quote.drop} ki cab {cab_quote.pickup_time} par {_format_inr(cab_quote.fare_inr)}"
+            )
+        if food_quote is not None:
+            parts.append(f"{food_quote.summary} {_format_inr(food_quote.total_inr)}")
+        body = ", aur ".join(parts)
+        return f"{body}. Total {_format_inr(total_inr)}. Book kar doon?"
+
+    parts = []
+    if cab_quote is not None:
+        parts.append(
+            f"Cab {cab_quote.pickup} to {cab_quote.drop} at {cab_quote.pickup_time} is {_format_inr(cab_quote.fare_inr)}"
+        )
+    if food_quote is not None:
+        food_clause = (
+            f"{food_quote.summary} ({_format_inr(food_quote.unit_price_inr)} per person) is "
+            f"{_format_inr(food_quote.total_inr)}"
+        )
+        if budget and budget.limit_inr is not None and budget.scope == "food":
+            op_label = "under" if budget.operator == "lt" else "within"
+            food_clause += f" ({op_label} your {_format_inr(budget.limit_inr)} lunch budget)"
+        parts.append(food_clause)
+    if budget and budget.limit_inr is not None and budget.scope == "total":
+        op_label = "under" if budget.operator == "lt" else "within"
+        parts.append(f"combined budget {op_label} {_format_inr(budget.limit_inr)}")
+    joined = " and ".join(parts)
+    action = "Shall I book both?" if (cab_quote and food_quote) else "Shall I place this booking?"
+    return f"{joined}. Total {_format_inr(total_inr)}. {action}"
+
+
+def _compose_warning_message(
+    *,
+    food_quote: Optional[FoodQuote],
+    breaches: list[PolicyBreach],
+    alternative: Optional[AlternativeOffer],
+    language: LanguageChoice,
+) -> str:
+    details = " ".join(b.detail for b in breaches)
+    if alternative is not None:
+        if language == "hinglish":
+            return (
+                f"{details} Iski jagah {_format_inr(alternative.total_inr)} ka "
+                f"{alternative.summary} ({_format_inr(alternative.unit_price_inr)} per person) "
+                "available hai. Kya main combo quote karun?"
+            )
+        return (
+            f"{details} Would you like a quote for the {_format_inr(alternative.total_inr)} "
+            f"{alternative.summary} ({_format_inr(alternative.unit_price_inr)} per person)?"
+        )
+    if language == "hinglish":
+        return f"{details} Policy limit ke bahar hai, isliye main ise book nahi kar sakti."
+    return f"{details} This quote exceeds policy limits and cannot be booked."
+
+
+class SessionManager:
+    """Thread-safe, async-locked coordinator session & policy state manager."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._sessions_path: Path = Path(settings.sessions_path)
+        self._ledger_path: Path = Path(settings.ledger_path)
+        self._journal_lock = asyncio.Lock()
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._booking_workers: set[asyncio.Task[None]] = set()
+        self._sessions: dict[str, SessionRecord] = self._load_sessions()
+
+    async def close(self) -> None:
+        """Await any active background booking workers before server shutdown."""
+        workers = [task for task in self._booking_workers if not task.done()]
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        self._booking_workers.clear()
+
+    def _load_sessions(self) -> dict[str, SessionRecord]:
+        if not self._sessions_path.exists():
+            return {}
+        raw = self._sessions_path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {}
+        records = {sid: SessionRecord.model_validate(payload) for sid, payload in data.items()}
+        for record in records.values():
+            record.readback_completed_version = None
+            record.observed_audio_turns.clear()
+        return records
+
+    async def resume_interrupted(self) -> None:
+        """Resume durable approvals and reconcile receipts from older demo journals."""
+        for record in self._sessions.values():
+            pending_ledger = self._has_unlogged_receipt(record)
+            if record.state == "EXECUTING" and not record.approved_turn_id:
+                await self._recover_legacy_checkout(record)
+            elif record.approved_turn_id and (
+                record.state == "EXECUTING" or (record.state == "PARTIAL" and pending_ledger)
+            ):
+                await self.confirm_session(
+                    record.session_id, quote_version=record.quote_version,
+                    approval_turn_id=record.approved_turn_id,
+                )
+
+    async def _recover_legacy_checkout(self, record: SessionRecord) -> None:
+        # Old EXECUTING journals predate durable approval IDs. Restore attributable
+        # ledger entries and request fresh consent before any further dispatch.
+        rows = {row["order_id"]: row for row in await get_all_expenses(self._ledger_path)}
+        other_ids = {
+            rid for other in self._sessions.values() if other is not record
+            for rid in other.committed_expense_ids
+        }
+        for category, quote, prefix in (("cab", record.cab_quote, "CAB"), ("food", record.food_quote, "FOD")):
+            if quote is None:
+                continue
+            seed = f"{record.session_id}:v{record.quote_version}:{category}"
+            short = int(hashlib.sha256(seed.encode()).hexdigest()[:6], 16) % 900 + 100
+            receipt = f"{prefix}-{short}"
+            row = rows.get(receipt)
+            if row is None or receipt in other_ids or row["category"] != category:
+                continue
+            if isinstance(quote, CabQuote) and (quote.fare_inr, quote.provider) == (row["amount_inr"], row["vendor"]):
+                quote.booking_id, quote.status = receipt, "BOOKED"
+            elif isinstance(quote, FoodQuote) and (quote.total_inr, quote.seller) == (row["amount_inr"], row["vendor"]):
+                quote.order_id, quote.status = receipt, "PLACED"
+            else:
+                continue
+            if receipt not in record.committed_expense_ids:
+                record.committed_expense_ids.append(receipt)
+
+        cab = record.cab_quote
+        food = record.food_quote
+        pending_cab = cab if cab and not cab.booking_id else None
+        pending_food = food if food and not food.order_id else None
+        if pending_cab or pending_food:
+            record.state = "PARTIAL" if record.committed_expense_ids else "AWAITING_CONFIRMATION"
+            record.message = _compose_readback_message(
+                cab_quote=pending_cab, food_quote=pending_food,
+                budget=record.draft_budget, language=record.language,
+            )
+        else:
+            record.state = "COMPLETED"
+            record.message = "Recovered the recorded sandbox receipts."
+        await self._persist_sessions()
+
+    @staticmethod
+    def _has_unlogged_receipt(record: SessionRecord) -> bool:
+        cab_id = record.cab_quote and record.cab_quote.booking_id
+        food_id = record.food_quote and record.food_quote.order_id
+        return any(rid and rid not in record.committed_expense_ids for rid in (cab_id, food_id))
+
+    def _write_journal(self, payload: str) -> None:
+        self._sessions_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self._sessions_path.parent),
+            prefix=f".{self._sessions_path.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self._sessions_path)
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
+
+    async def _persist_sessions(self) -> None:
+        async with self._journal_lock:
+            records = {sid: rec.model_dump(mode="json") for sid, rec in self._sessions.items()}
+            payload = json.dumps(records, indent=2, ensure_ascii=False) + "\n"
+            write = asyncio.create_task(asyncio.to_thread(self._write_journal, payload))
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                # Finish this replacement before releasing the journal lock to a newer write.
+                await write
+                raise
+
+    def _lock_for(self, session_id: str) -> asyncio.Lock:
+        if session_id not in self._session_locks:
+            self._session_locks[session_id] = asyncio.Lock()
+        return self._session_locks[session_id]
+
+    def _get_record(self, session_id: str) -> SessionRecord:
+        record = self._sessions.get(session_id)
+        if record is None:
+            raise SessionNotFoundError(f"Unknown session: {session_id}")
+        return record
+
+    async def create_session(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        mode: Literal["live", "fallback"] = "fallback",
+    ) -> SessionRecord:
+        sid = session_id or f"sess-{uuid.uuid4().hex}"
+        async with self._lock_for(sid):
+            existing = self._sessions.get(sid)
+            if existing is not None:
+                existing.mode = mode
+                await self._persist_sessions()
+                return existing
+            record = SessionRecord(session_id=sid, mode=mode)
+            self._sessions[sid] = record
+            await self._persist_sessions()
+            return record
+
+    async def set_mode(
+        self, session_id: str, mode: Literal["live", "fallback"]
+    ) -> None:
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            record.mode = mode
+            await self._persist_sessions()
+
+    @staticmethod
+    def _tasks(record: SessionRecord) -> list[SnapshotTask]:
+        tasks: list[SnapshotTask] = []
+
+        if record.cab_quote is not None:
+            tasks.append(
+                SnapshotTask(
+                    category="cab",
+                    vendor=record.cab_quote.provider,
+                    summary=(
+                        f"{record.cab_quote.cab_type} · {record.cab_quote.pickup} "
+                        f"to {record.cab_quote.drop} · {record.cab_quote.pickup_time}"
+                    ),
+                    amount_inr=record.cab_quote.fare_inr,
+                    status=record.cab_quote.status,
+                    receipt_id=record.cab_quote.booking_id,
+                )
+            )
+
+        if record.food_quote is not None:
+            tasks.append(
+                SnapshotTask(
+                    category="food",
+                    vendor=record.food_quote.seller,
+                    summary=record.food_quote.summary,
+                    amount_inr=record.food_quote.total_inr,
+                    status=record.food_quote.status,
+                    receipt_id=record.food_quote.order_id,
+                )
+            )
+
+        return tasks
+
+    async def dashboard_orders(self) -> dict:
+        """Join the shared receipt ledger to the journal without exposing session handles."""
+        ledger = await get_all_expenses(self._ledger_path)
+        orders = {row["order_id"]: {**row, "summary": "", "ledger_status": "Recorded"} for row in ledger}
+        pending = []
+        for record in self._sessions.values():
+            tasks = self._tasks(record)
+            for task in tasks:
+                if task.receipt_id:
+                    row = orders.setdefault(task.receipt_id, {
+                        "order_id": task.receipt_id, "category": task.category,
+                        "vendor": task.vendor, "amount_inr": task.amount_inr,
+                        "timestamp": None, "gst_status": None, "approved_by": None,
+                        "ledger_status": "Awaiting ledger",
+                    })
+                    row["summary"] = task.summary
+            if record.state not in {"IDLE", "COMPLETED", "CANCELLED"}:
+                pending.append({
+                    "state": record.state, "message": record.message,
+                    "tasks": [task.model_dump() for task in tasks],
+                    "quote_version": record.quote_version,
+                })
+        return {
+            "orders": sorted(orders.values(), key=lambda row: row["timestamp"] or "", reverse=True),
+            "open_requests": list(reversed(pending)),
+        }
+
+    async def build_snapshot(self, session_id: str) -> Snapshot:
+        record = self._get_record(session_id)
+        tasks = self._tasks(record)
+        total_inr = sum(task.amount_inr for task in tasks)
+
+        all_expenses = await get_all_expenses(self._ledger_path)
+        committed_set = set(record.committed_expense_ids)
+        session_expenses = [
+            row for row in all_expenses if row["order_id"] in committed_set
+        ]
+
+        return Snapshot(
+            session_id=record.session_id,
+            quote_version=record.quote_version,
+            state=record.state,
+            message=record.message,
+            total_inr=total_inr,
+            tasks=tasks,
+            expenses=session_expenses,
+            latency_ms=record.latency_ms,
+            language=record.language,
+            readback_armed=(
+                record.state in {"AWAITING_CONFIRMATION", "PARTIAL"}
+                and record.readback_completed_version == record.quote_version
+            ),
+            retry_approval_turn_id=record.approved_turn_id if record.state == "PARTIAL" else None,
+            clarification_field=record.clarification_field,
+            alternative=record.alternative,
+            policy_breaches=record.policy_breaches,
+            sheet_sync_error=record.sheet_sync_error,
+            mode=record.mode,
+        )
+
+    async def get_snapshot(self, session_id: str) -> Snapshot:
+        async with self._lock_for(session_id):
+            self._get_record(session_id)
+            return await self.build_snapshot(session_id)
+
+    async def mark_readback_finished(
+        self, session_id: str, quote_version: int
+    ) -> Snapshot:
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            if record.quote_version != quote_version or record.state not in {
+                "AWAITING_CONFIRMATION",
+                "PARTIAL",
+            }:
+                raise ApprovalConflictError(
+                    f"Cannot arm readback for version {quote_version} in state {record.state}."
+                )
+            if record.readback_completed_version != quote_version:
+                record._armed_at = time.monotonic()
+            record.readback_completed_version = quote_version
+            await self._persist_sessions()
+            return await self.build_snapshot(session_id)
+
+    async def disarm_readback(self, session_id: str, *, quote_version: Optional[int] = None) -> Snapshot:
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            if quote_version is not None and (
+                record.quote_version != quote_version or record.state not in {"AWAITING_CONFIRMATION", "PARTIAL"}
+            ):
+                raise ApprovalConflictError("The quote changed before playback could start.")
+            record.readback_completed_version = None
+            record.observed_audio_turns.clear()
+            await self._persist_sessions()
+            return await self.build_snapshot(session_id)
+
+    async def reply_conversationally(
+        self,
+        session_id: str,
+        *,
+        message: str,
+        language: LanguageChoice = "en",
+        preserve_readback: bool = False,
+    ) -> Snapshot:
+        """Update session prompt for greetings or small talk without dropping draft state."""
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            if record.state == "CANCELLED" and record.off_topic_count >= 2:
+                return await self.build_snapshot(session_id)
+            record.language = language
+            if record.cab_quote is None and record.food_quote is None:
+                if record.state == "IDLE":
+                    record.state = "NEEDS_CLARIFICATION"
+                    record.clarification_field = None
+            elif not preserve_readback:
+                record._armed_at = None
+                record.readback_completed_version = None
+            record.message = message
+            await self._persist_sessions()
+            return await self.build_snapshot(session_id)
+
+    async def is_off_topic_closed(self, session_id: str) -> bool:
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            return record.state == "CANCELLED" and record.off_topic_count >= 2
+
+    async def handle_off_topic(
+        self, session_id: str, *, language: LanguageChoice = "en"
+    ) -> Snapshot:
+        """Give a single warning on off-topic/nonsense input, then close the conversation."""
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            if record.state in {"COMPLETED", "EXECUTING"}:
+                return await self.build_snapshot(session_id)
+            if record.state == "CANCELLED" and record.off_topic_count >= 2:
+                return await self.build_snapshot(session_id)
+
+            record.language = language
+            record.off_topic_count += 1
+            if record.off_topic_count == 1:
+                if record.cab_quote is None and record.food_quote is None:
+                    record.state = "NEEDS_CLARIFICATION"
+                    record.clarification_field = None
+                else:
+                    record._armed_at = None
+                    record.readback_completed_version = None
+                record.message = (
+                    "Main sirf corporate cab rides, team meals aur office spend policy mein madad kar sakti hoon. Kripya topic par rahein — bataiye kaunsi cab ya team meal arrange karni hai?"
+                    if language == "hinglish"
+                    else "I can only help with corporate rides, team meals, and office spend policy. Please stick to a cab or meal request so I can assist you."
+                )
+            else:
+                record.readback_completed_version = None
+                record._armed_at = None
+                record.observed_audio_turns.clear()
+                record.approved_turn_id = None
+                record.approved_version = None
+                record.state = "CANCELLED"
+                record.message = (
+                    "Maaf kijiye, main yeh conversation continue nahi kar sakti. Jab aapko corporate rides ya team meals mein madad chahiye ho tab wapas aayein."
+                    if language == "hinglish"
+                    else "Sorry, I can't continue this conversation. Come back when you need help with corporate rides, team meals, or spend policy."
+                )
+            await self._persist_sessions()
+            return await self.build_snapshot(session_id)
+
+    async def cancel_session(
+        self, session_id: str, *, message: Optional[str] = None
+    ) -> Snapshot:
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            if record.state == "CANCELLED" and record.off_topic_count >= 2:
+                return await self.build_snapshot(session_id)
+            if record.state in {"COMPLETED", "EXECUTING"}:
+                raise ApprovalConflictError("A completed or executing checkout cannot be cancelled.")
+            if self._has_unlogged_receipt(record):
+                raise ApprovalConflictError("Finish recording the approved receipts before cancelling.")
+            record.readback_completed_version = None
+            record.approved_turn_id = None
+            record.approved_version = None
+            record.state = "CANCELLED"
+            record.message = message or (
+                "Booking cancel kar di gayi hai. Koi kharch record nahi hua."
+                if record.language == "hinglish"
+                else "Request cancelled. No booking or expense was recorded."
+            )
+            if record.committed_expense_ids:
+                record.message = "Pending purchases cancelled. Previously confirmed receipts are saved."
+            await self._persist_sessions()
+            return await self.build_snapshot(session_id)
+
+    async def begin_wav_capture(self, session_id: str) -> str:
+        """Issue a single-use capture ID when the client starts recording a WAV."""
+        started_at = time.monotonic()
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            capture_id = uuid.uuid4().hex
+            record._wav_capture = (capture_id, started_at)
+            return capture_id
+
+    async def consume_wav_capture(self, session_id: str, capture_id: str) -> float:
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            capture = record._wav_capture
+            if capture is None or capture[0] != capture_id:
+                raise ApprovalConflictError("Unknown or expired audio capture.")
+            record._wav_capture = None
+            return capture[1]
+
+    async def register_audio_turn(
+        self, session_id: str, transcript: str, *, started_at: Optional[float], turn_id: Optional[str] = None
+    ) -> ObservedAudioTurn:
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            tid = turn_id or f"turn-{uuid.uuid4().hex[:10]}"
+            armed_at_start = (
+                started_at is not None
+                and record._armed_at is not None
+                and started_at >= record._armed_at
+                and record.state in {"AWAITING_CONFIRMATION", "PARTIAL"}
+                and record.readback_completed_version == record.quote_version
+            )
+            turn = ObservedAudioTurn(
+                turn_id=tid,
+                transcript=transcript,
+                quote_version=record.quote_version,
+                arrived_after_readback=armed_at_start,
+                created_at=_now_ist(self.settings.coordinator_profile.timezone),
+            )
+            record.observed_audio_turns[tid] = turn
+            await self._persist_sessions()
+            return turn
+
+    async def process_quote_request(
+        self,
+        session_id: str,
+        request: QuoteRequestInput,
+        *,
+        quote_delay_seconds: float = 0.3,
+    ) -> Snapshot:
+        """Apply new details or edits, validate missing fields, quote in parallel, and check policy."""
+        started = time.perf_counter()
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+
+            cab_booked = bool(record.cab_quote and record.cab_quote.booking_id)
+            food_placed = bool(record.food_quote and record.food_quote.order_id)
+            if record.state == "CANCELLED" and record.off_topic_count >= 2:
+                return await self.build_snapshot(session_id)
+            if record.state in {"COMPLETED", "EXECUTING"}:
+                raise ApprovalConflictError(f"Cannot edit a {record.state.lower()} checkout.")
+            if self._has_unlogged_receipt(record):
+                raise ApprovalConflictError("Finish recording the approved receipts before editing.")
+            for completed, proposed, original in (
+                (cab_booked, request.cab, record.draft_cab),
+                (food_placed, request.food, record.draft_food),
+            ):
+                if completed and proposed:
+                    fields = proposed.model_dump(exclude_unset=True, exclude_none=True)
+                    if any(getattr(original, key, None) != val for key, val in fields.items()):
+                        raise ApprovalConflictError("A completed purchase cannot be edited.")
+
+            # Every new quote/edit disarms any prior consent and starts a new quote version.
+            record.readback_completed_version = None
+            record.approved_turn_id = None
+            record.approved_version = None
+            record.quote_version += 1
+            record.clarification_field = None
+
+            if request.language:
+                record.language = request.language
+
+            if any(
+                x is not None
+                for x in (request.cab, request.food, request.budget)
+            ) or request.accept_alternative:
+                record.off_topic_count = 0
+
+            if request.accept_alternative and record.alternative is not None:
+                if record.draft_food is None:
+                    record.draft_food = FoodRequestSpec(
+                        items_query=record.alternative.items_query,
+                        headcount=record.alternative.headcount,
+                    )
+                else:
+                    record.draft_food.items_query = record.alternative.items_query
+                    record.draft_food.headcount = record.alternative.headcount
+
+            if request.cab is not None and not cab_booked:
+                if record.draft_cab is None:
+                    record.draft_cab = request.cab.model_copy()
+                else:
+                    for field_name in (
+                        "pickup",
+                        "drop",
+                        "pickup_time",
+                        "cab_type",
+                        "passenger_name",
+                    ):
+                        val = getattr(request.cab, field_name)
+                        if val is not None and (
+                            field_name not in {"cab_type", "passenger_name"}
+                            or val != CabRequestSpec.model_fields[field_name].default
+                        ):
+                            setattr(record.draft_cab, field_name, val)
+
+            if request.food is not None and not food_placed:
+                if record.draft_food is None:
+                    record.draft_food = request.food.model_copy()
+                else:
+                    for field_name in (
+                        "items_query",
+                        "headcount",
+                        "dietary",
+                        "delivery_location",
+                    ):
+                        val = getattr(request.food, field_name)
+                        if val is not None and (
+                            field_name != "dietary"
+                            or val != FoodRequestSpec.model_fields["dietary"].default
+                        ):
+                            setattr(record.draft_food, field_name, val)
+
+            if request.budget is not None and request.budget.limit_inr is not None:
+                record.draft_budget = request.budget.model_copy()
+            elif request.budget is not None and request.budget.scope is not None:
+                if record.draft_budget is None:
+                    record.draft_budget = request.budget.model_copy()
+                else:
+                    record.draft_budget.scope = request.budget.scope
+
+            profile = self.settings.coordinator_profile
+            cab_spec = record.draft_cab
+            food_spec = record.draft_food
+            budget_spec = record.draft_budget
+
+            if cab_spec is None and food_spec is None:
+                record.cab_quote = None
+                record.food_quote = None
+                record.alternative = None
+                record.policy_breaches = []
+                record.state = "NEEDS_CLARIFICATION"
+                record.message = (
+                    "Zaroor! Batayein aapko cab chahiye, team meal, ya dono?"
+                    if record.language == "hinglish"
+                    else "I'd be happy to help — would you like to arrange a cab, a team meal, or both?"
+                )
+                record.latency_ms = round((time.perf_counter() - started) * 1000)
+                await self._persist_sessions()
+                return await self.build_snapshot(session_id)
+
+            # Check invalid / missing fields one question at a time without side effects.
+            clarification = self._check_missing_or_invalid(
+                cab_spec=cab_spec,
+                food_spec=food_spec,
+                budget_spec=budget_spec,
+                default_pickup=profile.office_location,
+                default_delivery=profile.default_delivery_location,
+                language=record.language,
+            )
+            if clarification is not None:
+                if not cab_booked:
+                    record.cab_quote = None
+                if not food_placed:
+                    record.food_quote = None
+                record.alternative = None
+                record.policy_breaches = []
+                record.state = "NEEDS_CLARIFICATION"
+                record.clarification_field, record.message = clarification
+                record.latency_ms = round((time.perf_counter() - started) * 1000)
+                await self._persist_sessions()
+                return await self.build_snapshot(session_id)
+
+            # Fill visible office profile defaults before quoting.
+            coros: list[Any] = []
+            kinds: list[str] = []
+            if cab_spec is not None and not cab_booked:
+                cab_spec.pickup = cab_spec.pickup or profile.office_location
+                if cab_spec.pickup_time:
+                    cab_spec.pickup_time = format_spoken_time(cab_spec.pickup_time)
+                coros.append(
+                    get_cab_quote(
+                        pickup=cab_spec.pickup,
+                        drop=cab_spec.drop or "",
+                        pickup_time=cab_spec.pickup_time or "",
+                        cab_type=cab_spec.cab_type,
+                        passenger_name=cab_spec.passenger_name,
+                        quote_id=f"CAB-Q{record.quote_version:02d}",
+                        delay_seconds=quote_delay_seconds,
+                    )
+                )
+                kinds.append("cab")
+            elif cab_spec is None:
+                record.cab_quote = None
+
+            if food_spec is not None and not food_placed:
+                food_spec.delivery_location = (
+                    food_spec.delivery_location or profile.default_delivery_location
+                )
+                coros.append(
+                    get_food_quote(
+                        items_query=food_spec.items_query or "Veg Executive Thali",
+                        headcount=int(food_spec.headcount or 0),
+                        dietary=food_spec.dietary,
+                        delivery_location=food_spec.delivery_location,
+                        quote_id=f"ONDC-Q{record.quote_version:02d}",
+                        delay_seconds=quote_delay_seconds,
+                    )
+                )
+                kinds.append("food")
+            elif food_spec is None:
+                record.food_quote = None
+
+            results = await asyncio.gather(*coros)
+            for kind, res in zip(kinds, results):
+                if kind == "cab":
+                    record.cab_quote = CabQuote.model_validate(res)
+                else:
+                    record.food_quote = FoodQuote.model_validate(res)
+
+            breaches, alternative = evaluate_policy(
+                cab_quote=record.cab_quote,
+                food_quote=record.food_quote,
+                budget=budget_spec,
+                caps=self.settings.budget_caps,
+            )
+            record.policy_breaches = breaches
+            record.alternative = alternative
+
+            if breaches:
+                record.state = "POLICY_WARNING"
+                record.message = _compose_warning_message(
+                    food_quote=record.food_quote,
+                    breaches=breaches,
+                    alternative=alternative,
+                    language=record.language,
+                )
+            else:
+                record.state = "AWAITING_CONFIRMATION"
+                record.message = _compose_readback_message(
+                    cab_quote=None if cab_booked else record.cab_quote,
+                    food_quote=None if food_placed else record.food_quote,
+                    budget=budget_spec,
+                    language=record.language,
+                )
+
+            if cab_booked or food_placed:
+                settled = "Cab already booked" if cab_booked else "Meal already placed"
+                paid = record.cab_quote.fare_inr if cab_booked else record.food_quote.total_inr
+                record.message = f"{settled} at {_format_inr(paid)}. {record.message}"
+
+            record.latency_ms = round((time.perf_counter() - started) * 1000)
+            await self._persist_sessions()
+            return await self.build_snapshot(session_id)
+
+    def _check_missing_or_invalid(
+        self,
+        *,
+        cab_spec: Optional[CabRequestSpec],
+        food_spec: Optional[FoodRequestSpec],
+        budget_spec: Optional[BudgetConstraint],
+        default_pickup: str,
+        default_delivery: str,
+        language: LanguageChoice,
+    ) -> Optional[tuple[str, str]]:
+        if cab_spec is not None:
+            if not (cab_spec.drop and cab_spec.drop.strip()):
+                return "drop", (
+                    "Cab kis destination ke liye book karni hai?"
+                    if language == "hinglish"
+                    else "Where should the cab drop off?"
+                )
+            if not (cab_spec.pickup_time and cab_spec.pickup_time.strip()):
+                return "pickup_time", (
+                    "Cab kis time ke liye chahiye?"
+                    if language == "hinglish"
+                    else "What pickup time do you need for the cab?"
+                )
+            if not (cab_spec.pickup or default_pickup):
+                return "pickup", "Where should the cab pick up from?"
+
+        if food_spec is not None:
+            if food_spec.headcount is None:
+                return "headcount", (
+                    "Khana kitne logon ke liye order karna hai?"
+                    if language == "hinglish"
+                    else "How many people is the food order for?"
+                )
+            if food_spec.headcount <= 0:
+                return "headcount", (
+                    "Headcount zero se zyada hona chahiye. Kitne logon ke liye order karun?"
+                    if language == "hinglish"
+                    else "Headcount must be a positive number. How many people is the meal for?"
+                )
+            if not (food_spec.delivery_location or default_delivery):
+                return "delivery_location", "Where should the meal be delivered?"
+
+        if budget_spec is not None and budget_spec.limit_inr is not None:
+            if budget_spec.limit_inr <= 0:
+                return "limit_inr", "Budget limit must be a positive amount in rupees."
+            if budget_spec.scope == "unclear" and cab_spec is not None and food_spec is not None:
+                return "budget_scope", (
+                    f"Kya {_format_inr(budget_spec.limit_inr)} ki limit sirf lunch ke liye hai ya cab aur lunch dono ke liye?"
+                    if language == "hinglish"
+                    else f"Does the {_format_inr(budget_spec.limit_inr)} limit apply to lunch only, or to both the cab and lunch?"
+                )
+        return None
+
+    async def _authorize_confirmation_locked(
+        self,
+        record: SessionRecord,
+        *,
+        quote_version: int,
+        approval_turn_id: str,
+    ) -> bool:
+        """Validate spoken-approval guardrails and mark EXECUTING. Return True if already completed."""
+        if (
+            record.state == "COMPLETED"
+            and record.approved_version == quote_version
+            and record.approved_turn_id == approval_turn_id
+        ):
+            return True
+
+        if record.quote_version != quote_version:
+            raise ApprovalConflictError(
+                f"Stale quote_version {quote_version}; current version is {record.quote_version}."
+            )
+        retrying_approved = (
+            record.state in {"EXECUTING", "PARTIAL"}
+            and record.approved_version == quote_version
+            and record.approved_turn_id == approval_turn_id
+        )
+        if not retrying_approved:
+            if record.state not in {"AWAITING_CONFIRMATION", "PARTIAL"}:
+                raise ApprovalConflictError(
+                    f"Session cannot be confirmed from state {record.state}."
+                )
+            if record.readback_completed_version != quote_version:
+                raise ApprovalConflictError(
+                    "Readback playback has not finished for the current quote version."
+                )
+
+            turn = record.observed_audio_turns.get(approval_turn_id)
+            if turn is None:
+                raise ApprovalConflictError(
+                    "approval_turn_id does not match any server-observed user audio turn."
+                )
+            if not turn.arrived_after_readback or turn.quote_version != quote_version:
+                raise ApprovalConflictError(
+                    "Audio turn did not arrive after completed readback for this quote version."
+                )
+            if classify_approval_utterance(turn.transcript) != "approve":
+                raise ApprovalConflictError(
+                    f"Audio turn '{turn.transcript}' is not an explicit approval."
+                )
+        if record.cab_quote is None and record.food_quote is None:
+            raise ApprovalConflictError("No quotes exist to confirm.")
+
+        record.approved_turn_id = approval_turn_id
+        record.approved_version = quote_version
+        record.state = "EXECUTING"
+        record.message = (
+            "Approved! Aapka order place kar rahi hoon."
+            if record.language == "hinglish"
+            else "Approved! Placing your order now."
+        )
+        await self._persist_sessions()
+        return False
+
+    async def _execute_booking_locked(
+        self,
+        record: SessionRecord,
+        session_id: str,
+        *,
+        quote_version: int,
+        started: float,
+        commit_delay_seconds: float = 0.4,
+        simulate_food_failure: bool = False,
+    ) -> Snapshot:
+        """Dispatch idempotent vendor orders, write local ledger, mirror to Sheet, and persist."""
+        # Vendor keys survive a crash between dispatch and journaling the receipt.
+        calls = {}
+        if record.cab_quote and not record.cab_quote.booking_id:
+            calls["cab"] = book_cab(
+                record.cab_quote, f"{session_id}:v{quote_version}:cab",
+                delay_seconds=commit_delay_seconds,
+            )
+        if record.food_quote and not record.food_quote.order_id:
+            calls["food"] = place_food_order(
+                record.food_quote, f"{session_id}:v{quote_version}:food",
+                delay_seconds=commit_delay_seconds, simulate_failure=simulate_food_failure,
+            )
+        errors = []
+        outcomes = await asyncio.gather(*calls.values(), return_exceptions=True)
+        for kind, outcome in zip(calls, outcomes):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, Exception):
+                errors.append(f"{kind}: {outcome}")
+            elif kind == "cab":
+                record.cab_quote = CabQuote.model_validate(outcome)
+            else:
+                record.food_quote = FoodQuote.model_validate(outcome)
+        await self._persist_sessions()
+
+        receipts = []
+        if record.cab_quote and record.cab_quote.booking_id:
+            cab = record.cab_quote
+            receipts.append((cab.booking_id, "cab", cab.provider, cab.fare_inr))
+        if record.food_quote and record.food_quote.order_id:
+            food = record.food_quote
+            receipts.append((food.order_id, "food", food.seller, food.total_inr))
+
+        newly_logged_rows = []
+        for receipt_id, category, vendor, amount in receipts:
+            if receipt_id in record.committed_expense_ids:
+                continue
+            try:
+                row = await log_expense(
+                    order_id=receipt_id, category=category, vendor=vendor, amount_inr=amount,
+                    gst_status="GST Verified", approved_by=self.settings.coordinator_profile.approver_name,
+                    timestamp=_now_ist(self.settings.coordinator_profile.timezone),
+                    ledger_path=self._ledger_path,
+                )
+            except (OSError, ValueError) as exc:
+                errors.append(f"{category} ledger: {exc}")
+                continue
+            record.committed_expense_ids.append(receipt_id)
+            newly_logged_rows.append(row)
+            await self._persist_sessions()
+
+        if self.settings.sheet_id and newly_logged_rows:
+            record.sheet_sync_error = await mirror_expenses_to_sheet(
+                newly_logged_rows,
+                self.settings.sheet_id,
+                self.settings.google_application_credentials,
+                service_account_email=self.settings.sheets_service_account_email,
+            )
+        else:
+            record.sheet_sync_error = None
+
+        if errors:
+            record.state = "PARTIAL"
+            record.message = (
+                "Partial completion: "
+                + "; ".join(errors)
+                + ". Succeeded receipts are saved; retry to finish the remaining item."
+            )
+        else:
+            record.state = "COMPLETED"
+            if record.cab_quote and record.food_quote:
+                record.message = (
+                    "Cab book aur khane ka order place ho gaya. Dono expenses record ho gaye."
+                    if record.language == "hinglish"
+                    else "Cab booked and meal placed. Two expenses recorded."
+                )
+            elif record.cab_quote:
+                record.message = (
+                    f"Cab booked ({record.cab_quote.booking_id}). One expense recorded."
+                )
+            else:
+                assert record.food_quote is not None
+                record.message = (
+                    f"Meal placed ({record.food_quote.order_id}). One expense recorded."
+                )
+
+        record.latency_ms = round((time.perf_counter() - started) * 1000)
+        await self._persist_sessions()
+        return await self.build_snapshot(session_id)
+
+    async def start_confirm_session(
+        self,
+        session_id: str,
+        *,
+        quote_version: int,
+        approval_turn_id: str,
+        on_complete: Optional[Callable[[Snapshot], Coroutine[Any, Any, None]]] = None,
+        commit_delay_seconds: float = 0.4,
+    ) -> Snapshot:
+        """Authorize spoken approval immediately and place orders in a background worker."""
+        started = time.perf_counter()
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            already_completed = await self._authorize_confirmation_locked(
+                record, quote_version=quote_version, approval_turn_id=approval_turn_id
+            )
+            snapshot = await self.build_snapshot(session_id)
+            if already_completed:
+                return snapshot
+
+        async def _worker() -> None:
+            try:
+                async with self._lock_for(session_id):
+                    rec = self._get_record(session_id)
+                    final_snap = await self._execute_booking_locked(
+                        rec,
+                        session_id,
+                        quote_version=quote_version,
+                        started=started,
+                        commit_delay_seconds=commit_delay_seconds,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Background booking worker failed (%s): %s", type(exc).__name__, exc)
+                return
+            if on_complete is not None:
+                with contextlib.suppress(Exception):
+                    await on_complete(final_snap)
+
+        task = asyncio.create_task(_worker())
+        self._booking_workers.add(task)
+        task.add_done_callback(self._booking_workers.discard)
+        return snapshot
+
+    async def confirm_session(
+        self,
+        session_id: str,
+        *,
+        quote_version: int,
+        approval_turn_id: str,
+        commit_delay_seconds: float = 0.4,
+        simulate_food_failure: bool = False,
+    ) -> Snapshot:
+        """Validate armed readback + fresh audio approval turn, then commit idempotently."""
+        started = time.perf_counter()
+        async with self._lock_for(session_id):
+            record = self._get_record(session_id)
+            already_completed = await self._authorize_confirmation_locked(
+                record, quote_version=quote_version, approval_turn_id=approval_turn_id
+            )
+            if already_completed:
+                return await self.build_snapshot(session_id)
+            return await self._execute_booking_locked(
+                record,
+                session_id,
+                quote_version=quote_version,
+                started=started,
+                commit_delay_seconds=commit_delay_seconds,
+                simulate_food_failure=simulate_food_failure,
+            )

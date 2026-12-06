@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0f172a" />
+    <title>Silky · A smooth operator</title>
+    <link rel="icon" href="/assets/mark.svg" type="image/svg+xml" />
+    <link rel="preload" href="/assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/fonts.css" />
+    <link rel="stylesheet" href="/receipt-panel.css" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to voice agent</a>
+
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="/" aria-label="Silky home">
+          <img src="/assets/mark.svg" alt="" width="32" height="32" />
+          <span class="brand-wordmark">
+            <span class="brand-name">Silky</span>
+            <span class="brand-tagline">A smooth operator</span>
+          </span>
+        </a>
+
+        <div class="top-actions">
+          <button class="btn ghost sm" id="reconnect" hidden>Reconnect</button>
+          <button
+            class="btn ghost sm"
+            id="voice-toggle"
+            type="button"
+            aria-pressed="true"
+            title="Toggle spoken agent replies"
+          >
+            <span>Voice reply on</span>
+          </button>
+          <button class="btn ghost sm" data-dialog="policy" type="button">
+            Spend policy
+          </button>
+          <button class="btn ghost sm" id="new-session" type="button">
+            New chat
+          </button>
+          <a class="btn secondary sm" href="/dashboard/">
+            Coordinator dashboard
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main" class="agent-main" tabindex="-1">
+      <section class="agent-stage" id="voice-stage" aria-labelledby="stage-title">
+        <canvas id="hero-field" aria-hidden="true"></canvas>
+        <canvas id="ribbon" aria-hidden="true"></canvas>
+
+        <div class="stage-content">
+          <button
+            id="mic"
+            class="voice-orb"
+            type="button"
+            aria-pressed="false"
+            aria-label="Start speaking"
+          >
+            <span class="orb-ring orb-ring-outer" aria-hidden="true"></span>
+            <span class="orb-ring orb-ring-inner" aria-hidden="true"></span>
+            <span class="orb-core">
+              <i data-icon="mic"></i>
+            </span>
+          </button>
+
+          <h1 id="stage-title">How can I help the team?</h1>
+          <p class="stage-subtitle" id="stage-subtitle">
+            Speak in English or Hinglish. I can arrange rides and team meals.
+          </p>
+
+          <div class="stage-meta" hidden>
+            <button class="btn stop-agent" id="stop-agent" type="button" hidden>
+              <i data-icon="stop"></i><span>Stop agent</span>
+            </button>
+            <button class="btn secondary" id="read-quote" type="button" hidden>
+              <i data-icon="audio"></i><span>Hear quote</span>
+            </button>
+          </div>
+          <div class="listen-toggles">
+            <label class="listen-option">
+              <input type="checkbox" id="hands-free" checked />
+              <span>Hands-free conversation</span>
+            </label>
+            <label
+              class="listen-option"
+              title="Automatically listen for your spoken confirmation after reading a quote aloud"
+            >
+              <input type="checkbox" id="auto-approval" checked />
+              <span>Auto voice approval</span>
+            </label>
+          </div>
+          <div class="noise-control" title="Raise this threshold to ignore stronger background noise">
+            <label for="noise-threshold">Voice threshold</label>
+            <input
+              type="range"
+              id="noise-threshold"
+              min="5"
+              max="95"
+              step="5"
+              value="35"
+              aria-label="Voice noise threshold"
+            />
+            <span class="noise-badge" id="noise-level-label">Balanced</span>
+            <span class="noise-meter" aria-hidden="true">
+              <i id="noise-meter-fill"></i>
+              <em id="noise-meter-gate"></em>
+            </span>
+          </div>
+          <div id="feedback" class="stage-notice" role="status"></div>
+          <a class="stage-link" href="#request-tools" id="stage-link"
+            >Type or try a suggestion <span aria-hidden="true">↓</span></a
+          >
+        </div>
+      </section>
+
+      <div class="request-sheet" id="request-tools" tabindex="-1">
+        <section class="suggestions" id="suggestions" aria-label="Suggested requests">
+          <p class="suggestions-label">Try asking</p>
+          <div class="chip-grid">
+            <button
+              class="chip"
+              type="button"
+              data-preset="Book a sedan from Koramangala to BLR airport at 6 PM."
+            >
+              <span class="chip-icon teal"><i data-icon="car"></i></span>
+              <span class="chip-text">
+                <strong>Airport cab</strong>
+                <small>Koramangala → BLR at 6 PM</small>
+              </span>
+            </button>
+
+            <button
+              class="chip"
+              type="button"
+              data-preset="Order veg lunch for eight people. Lunch budget is under ₹2,400."
+            >
+              <span class="chip-icon amber"><i data-icon="meal"></i></span>
+              <span class="chip-text">
+                <strong>Team lunch</strong>
+                <small>8 veg thalis under ₹2,400</small>
+              </span>
+            </button>
+
+            <button
+              class="chip"
+              type="button"
+              data-preset="Book a sedan from Koramangala to BLR airport at 6 PM and order veg lunch for eight. Lunch budget is under ₹2,400."
+            >
+              <span class="chip-icon violet"><i data-icon="layers"></i></span>
+              <span class="chip-text">
+                <strong>Cab + team lunch</strong>
+                <small>Airport ride and lunch for eight</small>
+              </span>
+            </button>
+
+            <button
+              class="chip"
+              type="button"
+              data-preset="Order premium biryani feast for 10 people for ₹4,500."
+            >
+              <span class="chip-icon rose"><i data-icon="shield"></i></span>
+              <span class="chip-text">
+                <strong>Find a meal within budget</strong>
+                <small>Compare the biryani and combo prices</small>
+              </span>
+            </button>
+
+            <button
+              class="chip"
+              type="button"
+              data-preset="Indiranagar ke liye ek cab bhej do chaar baje, aur chhe guests ke liye snacks mangwa lo."
+            >
+              <span class="chip-icon sky"><i data-icon="chat"></i></span>
+              <span class="chip-text">
+                <strong>Hinglish request</strong>
+                <small>4 PM Indiranagar cab + 6 snacks</small>
+              </span>
+            </button>
+          </div>
+        </section>
+
+        <form id="composer" class="prompt-bar" autocomplete="off">
+          <div class="prompt-shell">
+            <input
+              id="command"
+              required
+              maxlength="2000"
+              placeholder="Type a request…"
+              aria-label="Type your request"
+            />
+            <button type="button" class="btn ghost sm" id="dictate" hidden>Dictate</button>
+            <button class="btn primary sm" type="submit" id="send-btn">
+              <i data-icon="send"></i><span>Send</span>
+            </button>
+          </div>
+        </form>
+
+        <section
+          class="workspace-live"
+          id="workspace-live"
+          hidden
+          aria-label="Active request and conversation"
+        >
+          <div class="live-grid">
+            <section id="activity" class="panel" aria-labelledby="activity-heading">
+              <div class="panel-head">
+                <div class="section-name">
+                  <i data-icon="chat"></i>
+                  <h2 id="activity-heading">Conversation</h2>
+                </div>
+                <span class="plain-count" id="message-count">0 turns</span>
+              </div>
+              <div
+                id="messages"
+                role="log"
+                aria-label="Session conversation"
+                aria-live="polite"
+                tabindex="0"
+              ></div>
+            </section>
+
+            <section id="tracker" class="panel" aria-labelledby="tracker-heading">
+              <div class="panel-head">
+                <div class="section-name">
+                  <i data-icon="list"></i>
+                  <h2 id="tracker-heading">Current quote &amp; approval</h2>
+                </div>
+                <span id="state" class="badge">Idle</span>
+              </div>
+
+              <div id="receipt-panel"></div>
+
+              <div id="workflow-actions" class="workflow-actions" hidden>
+                <button class="btn secondary" id="read-quote-inline" type="button" hidden>
+                  <i data-icon="audio"></i><span>Hear quote</span>
+                </button>
+                <button class="btn primary" id="approve-voice" type="button" hidden>
+                  <i data-icon="mic"></i><span>Speak approval</span>
+                </button>
+                <button class="btn primary" id="alternative" type="button" hidden>
+                  Quote alternative
+                </button>
+                <button class="btn secondary" id="retry" type="button" hidden>
+                  Retry approved items
+                </button>
+                <button class="btn ghost" id="cancel" type="button" hidden>Cancel</button>
+              </div>
+
+              <div id="session-ledger-wrap" class="session-ledger-wrap" hidden>
+                <div class="session-ledger-head">
+                  <span>Confirmed receipts</span>
+                  <a href="/dashboard/" class="mini-link">View all in dashboard →</a>
+                </div>
+                <div id="expense-rows"></div>
+              </div>
+            </section>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="agent-footer">
+      <span>Sandbox bookings</span>
+      <button class="link-btn" data-dialog="guide" type="button">How spoken approval works</button>
+    </footer>
+
+    <dialog id="dialog" aria-labelledby="dialog-title">
+      <div class="dialog-head">
+        <h2 id="dialog-title"></h2>
+        <button id="dismiss" class="icon-button" aria-label="Close dialog">
+          <i data-icon="close"></i>
+        </button>
+      </div>
+      <div id="dialog-body"></div>
+      <div class="dialog-actions" id="dialog-actions"></div>
+    </dialog>
+
+    <noscript>Enable JavaScript to use the Silky voice agent.</noscript>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

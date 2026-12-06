@@ -1,1 +1,1 @@
-"""SpeakOnce backend package."""
+"""Silky backend package."""
