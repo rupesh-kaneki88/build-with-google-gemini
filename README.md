@@ -6,6 +6,12 @@ Team **a-bit** is building Silky for **Build with Google Gemini**, PS 02 — Voi
 
 An office coordinator arranging an airport pickup and a team lunch has to collect quotes, check policy and user budgets, review costs, and record receipts. Silky handles that workflow aloud in Indian English or Hinglish over direct APIs while leaving every spend approval explicitly with the coordinator.
 
+## Try the prototype
+
+- [Voice workspace](https://silky-93661409507.asia-southeast1.run.app/) opens directly in your browser.
+- [Coordinator dashboard](https://silky-93661409507.asia-southeast1.run.app/dashboard/) accepts the demo password `Gks_m3VqXzYaJ7ssmWx1sZNKCQpmKl40`.
+- [Sample quote and receipt screens](https://silky-93661409507.asia-southeast1.run.app/receipt-preview.html) show the workflow with demo data.
+
 ## A sample booking
 
 > **Coordinator** — “Koramangala se airport ke liye 6 baje cab book karo, aur office ke liye eight veg thalis. Lunch ka budget ₹2,400 hai.”
