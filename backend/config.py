@@ -20,8 +20,11 @@ class BudgetCaps(BaseModel):
 class CoordinatorProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    office_configured: bool = False
+    office_name: str = ""
     office_location: str = "Koramangala"
     default_delivery_location: str = "Office"
+    contact_phone: str = ""
     timezone: str = "Asia/Kolkata"
     office_hours: str = "12:00 PM–8:00 PM IST"
     approver_name: str = "Demo coordinator"
@@ -41,18 +44,28 @@ class Settings(BaseSettings):
     live_model: str = Field(default="gemini-3.8-live", min_length=1)
     live_api_version: Optional[str] = None
     live_voice_name: str = Field(default="Puck", min_length=1)
+    text_model: str = Field(default="gemini-3.8-flash", min_length=1)
+    text_location: str = Field(default="global", min_length=1)
     tts_model: str = "gemini-3.8-flash-lite-tts"
     tts_location: str = "global"
     tts_voice_name: str = "en-in-concierge-3"
     tts_language_en: str = "en-IN"
     tts_language_hi: str = "hi-IN"
     google_application_credentials: str = ""
+    live_routes_enabled: bool = False
+    google_maps_api_key: str = ""
+    default_city: str = "Bengaluru"
     budget_caps: BudgetCaps = Field(default_factory=BudgetCaps)
     dashboard_password: SecretStr = SecretStr("")
     sheet_id: str = ""
     sheets_service_account_email: str = ""
     ledger_path: Path = REPO_ROOT / "expenses.json"
-    sessions_path: Path = REPO_ROOT / ".speakonce_sessions.json"
+    sessions_path: Path = REPO_ROOT / ".silky_sessions.json"
+    use_database: bool = False
+    db_path: Path = REPO_ROOT / "silky.db"
+    firestore_enabled: bool = False
+    firestore_required: bool = False
+    firestore_database: str = "(default)"
     coordinator_profile: CoordinatorProfile = Field(default_factory=CoordinatorProfile)
 
     @property

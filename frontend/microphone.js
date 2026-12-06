@@ -71,8 +71,8 @@ export async function prepareMicrophone() {
         processor.port.onmessage = ({ data }) => {
           if (data === "finished") return finish();
           if (onLevel) onLevel(packetRms(data));
+          packets.push(data);
           if (onPacket) onPacket(data);
-          else packets.push(data);
         };
         source.connect(rumbleFilter).connect(processor);
         processor.connect(context.destination);

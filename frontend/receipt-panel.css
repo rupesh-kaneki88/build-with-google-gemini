@@ -177,6 +177,69 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.provider-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+.provider-pill {
+  border: 1px solid #d7dfeb;
+  background: #f8fafd;
+  color: #2f3e59;
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.provider-pill:hover:not(:disabled) {
+  background: #eef3fc;
+  border-color: #9cb2e5;
+}
+.provider-pill.selected {
+  background: #edf3ff;
+  border-color: #3b5bdb;
+  color: #213a8f;
+  cursor: default;
+}
+.task-action {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 7px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: #111827;
+  color: #ffffff;
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+.task-action:hover {
+  background: #1f2937;
+}
+.task-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.metric-chip {
+  font-size: 0.65rem;
+  font-weight: 600;
+  color: #46546c;
+  background: #f1f5fa;
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+.metric-chip.ok {
+  color: #1e6244;
+  background: #e7f6ee;
+}
+.metric-chip.warn {
+  color: #8a4907;
+  background: #fff3db;
+}
 .table-scroll:focus-visible {
   outline-offset: -3px;
 }

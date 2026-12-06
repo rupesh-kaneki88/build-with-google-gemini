@@ -68,13 +68,64 @@ function ledger(rows) {
   return scroll;
 }
 
-function taskRow(task) {
+function taskMetricChips(task) {
+  const m = task.metrics;
+  if (!m || typeof m !== "object" || !Object.keys(m).length) return null;
+  const chips = [];
+  if (m.unit_price_inr) chips.push(`${money(m.unit_price_inr)}/head`);
+  if (m.cost_per_km_inr) chips.push(`${money(m.cost_per_km_inr)}/km`);
+  if (Number.isFinite(m.gst_inr) && m.gst_inr > 0) chips.push(`5% GST ${money(m.gst_inr)}`);
+  if (Number.isFinite(m.cap_pct) && m.cap_inr) {
+    chips.push({
+      text: `${m.cap_pct}% of ${money(m.cap_inr)} cap`,
+      tone: m.within_policy === false ? "warn" : "ok",
+    });
+  }
+  if (!chips.length) return null;
+  const bar = node("div", undefined, "task-metrics");
+  for (const item of chips) {
+    if (typeof item === "string") bar.append(node("span", item, "metric-chip"));
+    else bar.append(node("span", item.text, `metric-chip ${item.tone}`));
+  }
+  return bar;
+}
+
+function taskRow(task, snapshot) {
   const row = node("div", undefined, "task");
   const cab = task.category === "cab";
   const badge = node("span", undefined, "tile " + (cab ? "teal" : "amber"));
   badge.append(icon(cab ? "car" : "meal"));
   const info = node("div", undefined, "task-info");
   info.append(node("strong", task.vendor), node("small", task.summary));
+  const metricBar = taskMetricChips(task);
+  if (metricBar) info.append(metricBar);
+  if (task.options?.length && ["AWAITING_CONFIRMATION", "POLICY_WARNING", "NEEDS_CLARIFICATION"].includes(snapshot.state)) {
+    const opts = node("div", undefined, "provider-options");
+    for (const opt of task.options) {
+      const btn = node("button", `${opt.product} · ${money(opt.fare_inr)}`, "provider-pill");
+      btn.type = "button";
+      const active = opt.provider === task.vendor;
+      if (active) btn.classList.add("selected");
+      btn.disabled = active;
+      btn.setAttribute("aria-pressed", String(active));
+      btn.onclick = () =>
+        row.dispatchEvent(
+          new CustomEvent("silky:switch-provider", {
+            bubbles: true,
+            detail: { provider: opt.provider, product: opt.product },
+          }),
+        );
+      opts.append(btn);
+    }
+    info.append(opts);
+  }
+  if (task.action_url) {
+    const link = node("a", `${task.action_label || "Open in Uber"} ↗`, "task-action");
+    link.href = task.action_url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    info.append(link);
+  }
   if (task.receipt_id) info.append(node("code", task.receipt_id, "task-receipt"));
   const cost = node("div", undefined, "task-cost");
   cost.append(node("strong", money(task.amount_inr)), node("small", task.status.toLowerCase()));
@@ -92,7 +143,7 @@ export function renderReceiptPanel(snapshot) {
   if (!snapshot.tasks.length)
     parts.push(emptyState("list", "No active quote", "Quoted items and totals will appear here."));
   else {
-    parts.push(...snapshot.tasks.map(taskRow));
+    parts.push(...snapshot.tasks.map((task) => taskRow(task, snapshot)));
     const total = node("div", undefined, "total");
     total.append(node("span", "Request total"), node("strong", money(snapshot.total_inr)));
     parts.push(total);

@@ -23,7 +23,16 @@ MENU_ITEMS: dict[str, MenuItem] = {
     "office_combo": MenuItem("office_combo", "Office Combo", 270),
     "premium_biryani": MenuItem("premium_biryani", "Premium Biryani Feast", 450),
     "veg_snack_box": MenuItem("veg_snack_box", "Veg Snack Box", 90),
+    "cold_drink": MenuItem("cold_drink", "Cold Drink", 40),
 }
+
+
+class FoodAddon(BaseModel):
+    item_key: str
+    display_name: str
+    quantity: int = Field(gt=0)
+    unit_price_inr: int = Field(gt=0)
+    total_inr: int = Field(gt=0)
 
 
 class FoodQuote(BaseModel):
@@ -42,6 +51,7 @@ class FoodQuote(BaseModel):
     item_key: str
     dietary: str = "veg"
     delivery_location: str = "Office"
+    addons: list[FoodAddon] = Field(default_factory=list)
 
 
 def _deterministic_code(prefix: str, seed: str) -> str:
@@ -56,6 +66,27 @@ def resolve_menu_item(items_query: str, dietary: str = "veg") -> tuple[MenuItem,
 
     if any(word in query for word in ("biryani", "premium", "feast")):
         item = MENU_ITEMS["premium_biryani"]
+        label = item.display_name
+    elif any(
+        word in query
+        for word in (
+            "cold drink",
+            "soft drink",
+            "beverage",
+            "coke",
+            "pepsi",
+            "soda",
+            "cola",
+            "sprite",
+            "juice",
+            "lassi",
+            "chaas",
+            "buttermilk",
+            "water",
+            "drink",
+        )
+    ):
+        item = MENU_ITEMS["cold_drink"]
         label = item.display_name
     elif any(word in query for word in ("snack", "samosa", "chai", "coffee", "tea", "pakora")):
         item = MENU_ITEMS["veg_snack_box"]
@@ -76,6 +107,7 @@ async def get_food_quote(
     dietary: str = "veg",
     delivery_location: str = "Office",
     *,
+    addons: Optional[list[str]] = None,
     quote_id: Optional[str] = None,
     delay_seconds: float = 0.3,
 ) -> dict[str, Any]:
@@ -94,17 +126,43 @@ async def get_food_quote(
         await asyncio.sleep(delay_seconds)
 
     item, label = resolve_menu_item(query_clean, dietary_clean)
-    total_inr = item.unit_price_inr * headcount
+    addon_objs: list[FoodAddon] = []
+    seen_keys = {item.item_key}
+    for raw_addon in addons or []:
+        addon_clean = (raw_addon or "").strip()
+        if not addon_clean:
+            continue
+        addon_item, addon_label = resolve_menu_item(addon_clean, dietary_clean)
+        if addon_item.item_key in seen_keys:
+            continue
+        seen_keys.add(addon_item.item_key)
+        addon_objs.append(
+            FoodAddon(
+                item_key=addon_item.item_key,
+                display_name=addon_label,
+                quantity=headcount,
+                unit_price_inr=addon_item.unit_price_inr,
+                total_inr=addon_item.unit_price_inr * headcount,
+            )
+        )
+
+    base_total = item.unit_price_inr * headcount
+    addons_total = sum(a.total_inr for a in addon_objs)
+    total_inr = base_total + addons_total
     # Fixtures carry a 5% inclusive GST breakdown (e.g., 2160 total -> 108 gst).
     gst_inr = round(total_inr * 0.05)
 
+    items_desc = f"{headcount} × {label}"
+    if addon_objs:
+        items_desc += " + " + " + ".join(f"{a.quantity} × {a.display_name}" for a in addon_objs)
     summary = (
-        f"{headcount} × {label}"
-        if item.item_key in {"premium_biryani", "office_combo"}
-        else f"{headcount} × {label} · {delivery_clean}"
+        items_desc
+        if item.item_key in {"premium_biryani", "office_combo"} and not addon_objs
+        else f"{items_desc} · {delivery_clean}"
     )
+    addon_seed = ",".join(a.item_key for a in addon_objs)
     resolved_quote_id = quote_id or _deterministic_code(
-        "ONDC-Q", f"{item.item_key}|{headcount}|{dietary_clean}|{delivery_clean}"
+        "ONDC-Q", f"{item.item_key}|{headcount}|{dietary_clean}|{delivery_clean}|{addon_seed}"
     )
 
     quote = FoodQuote(
@@ -117,10 +175,11 @@ async def get_food_quote(
         status="QUOTED",
         order_id=None,
         headcount=headcount,
-        unit_price_inr=item.unit_price_inr,
+        unit_price_inr=total_inr // headcount,
         item_key=item.item_key,
         dietary=dietary_clean,
         delivery_location=delivery_clean,
+        addons=addon_objs,
     )
     return quote.model_dump()
 

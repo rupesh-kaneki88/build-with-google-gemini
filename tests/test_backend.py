@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 import tempfile
 import time
+from typing import Any
 import unittest
 from unittest.mock import patch
 import wave
@@ -549,8 +550,11 @@ class _FakeAsyncContext:
 
 
 class _FakeGenAIClient:
-    def __init__(self, session: _FakeLiveSession) -> None:
+    def __init__(self, session: _FakeLiveSession, *, model_text: str = "") -> None:
         self._session = session
+        self._model_text = model_text
+        self.last_connect_kwargs: dict[str, Any] = {}
+        self.last_generate_kwargs: dict[str, Any] = {}
         self.aio = self
 
     async def __aenter__(self) -> "_FakeGenAIClient":
@@ -566,7 +570,23 @@ class _FakeGenAIClient:
     def live(self) -> "_FakeGenAIClient":
         return self
 
+    @property
+    def models(self) -> "_FakeGenAIClient":
+        return self
+
+    async def generate_content(self, **kwargs: object) -> object:
+        self.last_generate_kwargs = kwargs
+        text = self._model_text
+
+        class _Resp:
+            pass
+
+        resp = _Resp()
+        resp.text = text  # type: ignore[attr-defined]
+        return resp
+
     def connect(self, **kwargs: object) -> _FakeAsyncContext:
+        self.last_connect_kwargs = kwargs
         return _FakeAsyncContext(self._session)
 
 
@@ -709,6 +729,377 @@ class TestMockedLiveBridge(unittest.TestCase):
 
                     self.assertGreaterEqual(len(fake_session.audio_chunks), 1)
                     self.assertEqual(len(fake_session.tool_responses), 1)
+
+    def test_text_fallback_and_ws_receive_prior_conversation_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings(
+                _env_file=None,
+                gcp_project_id="mock-project",
+                ledger_path=root / "expenses.json",
+                sessions_path=root / "sessions.json",
+            )
+            fake_session = _FakeLiveSession([])
+            plan_json = (
+                '{"action": "quote_update", "cab": {"pickup_time": "6:30 PM"}, '
+                '"language": "en", "accept_alternative": false}'
+            )
+            fake_client = _FakeGenAIClient(fake_session, model_text=plan_json)
+            app = create_app(settings)
+
+            with patch("backend.orchestrator.build_genai_client", return_value=fake_client):
+                with TestClient(app) as client:
+                    # 1. Start session with an initial typed booking turn.
+                    r1 = client.post(
+                        "/api/voice-command",
+                        json={"text": "Book a cab to Indiranagar at 6 PM", "session_id": None},
+                    )
+                    self.assertEqual(r1.status_code, 200)
+                    sid = r1.json()["session_id"]
+
+                    # 2. Contextual follow-up without explicit time triggers text LLM fallback with full history.
+                    r2 = client.post(
+                        "/api/voice-command",
+                        json={"text": "Wait make it half an hour later please", "session_id": sid},
+                    )
+                    self.assertEqual(r2.status_code, 200)
+                    s2 = r2.json()
+                    self.assertEqual(s2["state"], "AWAITING_CONFIRMATION")
+                    self.assertIn("6:30 PM", s2["tasks"][0]["summary"])
+                    prompt_sent = str(fake_client.last_generate_kwargs.get("contents", ""))
+                    self.assertIn("Book a cab to Indiranagar at 6 PM", prompt_sent)
+                    self.assertIn("draft_cab=", prompt_sent)
+
+                    # 3. Switching to Live WebSocket mid-session injects typed turns + updated draft state.
+                    with client.websocket_connect(f"/ws/voice?session_id={sid}") as ws:
+                        _ = ws.receive_json()  # session
+                        _ = ws.receive_json()  # snapshot
+                    sys_inst = str(fake_client.last_connect_kwargs["config"].system_instruction)
+                    self.assertIn("Recent conversation turns:", sys_inst)
+                    self.assertIn("Book a cab to Indiranagar at 6 PM", sys_inst)
+                    self.assertIn("Wait make it half an hour later please", sys_inst)
+                    self.assertIn("6:30 PM", sys_inst)
+
+    def test_live_wav_timeout_falls_back_to_flash_transcription(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings(
+                _env_file=None,
+                gcp_project_id="mock-project",
+                ledger_path=root / "expenses.json",
+                sessions_path=root / "sessions.json",
+                quote_delay_seconds=0.0,
+                execution_delay_seconds=0.0,
+            )
+            fake_req_client = _FakeGenAIClient(
+                _FakeLiveSession([]),
+                model_text='{"has_speech": true, "transcript": "Order veg lunch for 6 people"}',
+            )
+            app = create_app(settings)
+
+            with TestClient(app) as client:
+                with patch.object(
+                    app.state.orchestrator, "_run_live_wav_turn", side_effect=TimeoutError()
+                ), patch("backend.orchestrator.build_genai_client", return_value=fake_req_client):
+                    r1 = client.post(
+                        "/api/voice-command",
+                        files={"audio": ("req.wav", make_pcm16_16k_wav(), "audio/wav")},
+                    )
+                    self.assertEqual(r1.status_code, 200)
+                    snap = r1.json()
+                    self.assertEqual(snap["input_transcript"], "Order veg lunch for 6 people")
+                    self.assertEqual(snap["state"], "AWAITING_CONFIRMATION")
+                    self.assertEqual(snap["total_inr"], 1620)
+                    sid = snap["session_id"]
+
+                    client.post(
+                        f"/api/sessions/{sid}/readback-finished",
+                        json={"quote_version": snap["quote_version"]},
+                    ).raise_for_status()
+                    cap_id = client.post(f"/api/sessions/{sid}/audio-start").json()["capture_id"]
+
+                    fake_req_client._model_text = '{"has_speech": true, "transcript": "Confirm"}'
+                    r2 = client.post(
+                        "/api/voice-command",
+                        data={"session_id": sid, "capture_id": cap_id},
+                        files={"audio": ("confirm.wav", make_pcm16_16k_wav(), "audio/wav")},
+                    )
+                    self.assertEqual(r2.status_code, 200)
+                    done = r2.json()
+                    self.assertEqual(done["state"], "COMPLETED")
+                    self.assertEqual(len(done["expenses"]), 1)
+                    self.assertEqual(done["expenses"][0]["amount_inr"], 1620)
+
+    def test_food_addons_and_cold_drink_update_preserves_main_meal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings(
+                _env_file=None,
+                gcp_project_id="",
+                live_routes_enabled=False,
+                ledger_path=root / "expenses.json",
+                sessions_path=root / "sessions.json",
+                quote_delay_seconds=0.0,
+                execution_delay_seconds=0.0,
+            )
+            app = create_app(settings)
+
+            with TestClient(app) as client:
+                r1 = client.post(
+                    "/api/voice-command",
+                    json={"text": "Order veg lunch for 8 people", "session_id": None},
+                )
+                self.assertEqual(r1.status_code, 200)
+                s1 = r1.json()
+                sid = s1["session_id"]
+                self.assertEqual(s1["state"], "AWAITING_CONFIRMATION")
+                self.assertEqual(s1["total_inr"], 2160)
+                self.assertIn("8 × Veg Executive Thali", s1["tasks"][0]["summary"])
+
+                # Adding cold drink must preserve the main thali and add 8 × ₹40 = ₹320.
+                r2 = client.post(
+                    "/api/voice-command",
+                    json={"text": "Cold drink bhi add karna hai usme.", "session_id": sid},
+                )
+                self.assertEqual(r2.status_code, 200)
+                s2 = r2.json()
+                self.assertEqual(s2["state"], "AWAITING_CONFIRMATION")
+                self.assertEqual(s2["total_inr"], 2480)
+                self.assertIn(
+                    "8 × Veg Executive Thali + 8 × Cold Drink",
+                    s2["tasks"][0]["summary"],
+                )
+
+                # Clarification starting with "Nahi, ..." must not cancel or duplicate the add-on.
+                r3 = client.post(
+                    "/api/voice-command",
+                    json={
+                        "text": "Nahi, main bol raha tha ki usme cold drink bhi add karna hai.",
+                        "session_id": sid,
+                    },
+                )
+                self.assertEqual(r3.status_code, 200)
+                s3 = r3.json()
+                self.assertEqual(s3["state"], "AWAITING_CONFIRMATION")
+                self.assertEqual(s3["total_inr"], 2480)
+                self.assertIn(
+                    "8 × Veg Executive Thali + 8 × Cold Drink",
+                    s3["tasks"][0]["summary"],
+                )
+
+                # Removing the add-on drops back cleanly to the base meal.
+                r4 = client.post(
+                    "/api/voice-command",
+                    json={"text": "Cold drink hata do", "session_id": sid},
+                )
+                self.assertEqual(r4.status_code, 200)
+                s4 = r4.json()
+                self.assertEqual(s4["state"], "AWAITING_CONFIRMATION")
+                self.assertEqual(s4["total_inr"], 2160)
+                self.assertNotIn("Cold Drink", s4["tasks"][0]["summary"])
+
+                # 10 people (₹2,700) + Cold Drink (₹400) = ₹3,100 -> M1 policy warning (excess ₹100).
+                b1 = client.post(
+                    "/api/voice-command",
+                    json={"text": "Order veg lunch for 10 people", "session_id": None},
+                ).json()
+                sid2 = b1["session_id"]
+                self.assertEqual(b1["total_inr"], 2700)
+
+                b2 = client.post(
+                    "/api/voice-command",
+                    json={"text": "Cold drink bhi add karna hai usme.", "session_id": sid2},
+                ).json()
+                self.assertEqual(b2["state"], "POLICY_WARNING")
+                self.assertEqual(b2["total_inr"], 3100)
+                self.assertIn(
+                    "10 × Veg Executive Thali + 10 × Cold Drink",
+                    b2["tasks"][0]["summary"],
+                )
+
+                # Accepting the Office Combo alternative clears add-ons so total returns to ₹2,700.
+                b3 = client.post(
+                    "/api/voice-command",
+                    json={"text": "Use the combo", "session_id": sid2},
+                ).json()
+                self.assertEqual(b3["state"], "AWAITING_CONFIRMATION")
+                self.assertEqual(b3["total_inr"], 2700)
+                self.assertIn("10 × Office Combo", b3["tasks"][0]["summary"])
+                self.assertNotIn("Cold Drink", b3["tasks"][0]["summary"])
+
+
+class TestOfficeConfigAndMemoryCache(unittest.TestCase):
+    def _upload_confirm(
+        self, app: Any, client: TestClient, sid: str, capture_id: str, transcript: str
+    ) -> Any:
+        event = types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                input_transcription=types.Transcription(text=transcript, finished=True)
+            )
+        )
+        completed_turn = types.LiveServerMessage(
+            server_content=types.LiveServerContent(turn_complete=True)
+        )
+        fake = _FakeGenAIClient(_FakeLiveSession([event, completed_turn]))
+        with patch.object(app.state.orchestrator, "live_available", return_value=True), patch(
+            "backend.orchestrator.build_genai_client", return_value=fake
+        ):
+            return client.post(
+                "/api/voice-command",
+                data={"session_id": sid, "capture_id": capture_id, "transcript_hint": transcript},
+                files={"audio": ("turn.wav", make_pcm16_16k_wav(), "audio/wav")},
+            )
+
+    def test_prompts_for_missing_office_address_caches_rl_memories_and_deletes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings(
+                _env_file=None,
+                use_database=True,
+                firestore_enabled=False,
+                live_routes_enabled=False,
+                db_path=root / "silky_test.db",
+                ledger_path=root / "expenses.json",
+                sessions_path=root / "sessions.json",
+                dashboard_password="test-dash-password",
+                quote_delay_seconds=0.0,
+                execution_delay_seconds=0.0,
+            )
+            app = create_app(settings)
+            with TestClient(app) as client:
+                ws0 = client.get("/api/workspace").json()
+                self.assertFalse(ws0["office_configured"])
+
+                r1 = client.post(
+                    "/api/voice-command", json={"text": "Order veg lunch for 8 people"},
+                )
+                r1.raise_for_status()
+                draft = r1.json()
+                sid1 = draft["session_id"]
+                self.assertEqual(draft["state"], "NEEDS_CLARIFICATION")
+                self.assertEqual(draft["clarification_field"], "office_address")
+                self.assertIn("Coordinator Dashboard", draft["message"])
+
+                blocked = client.post(
+                    "/api/voice-command",
+                    json={"text": "Set office address to HSR Layout Sector 2, Bengaluru", "session_id": sid1},
+                ).json()
+                self.assertEqual(blocked["clarification_field"], "office_address")
+                self.assertFalse(client.get("/api/workspace").json()["office_configured"])
+
+                profile = {"office_location": "HSR Layout Sector 2, Bengaluru", "contact_phone": "+91 9876543210"}
+                self.assertEqual(client.post("/api/dashboard/office", json=profile).status_code, 401)
+                client.post("/api/dashboard/login", json={"password": "test-dash-password"}).raise_for_status()
+                client.post("/api/dashboard/office", json=profile).raise_for_status()
+                s2 = client.post(
+                    "/api/voice-command", json={"text": "Resume request", "session_id": sid1},
+                ).json()
+                self.assertEqual(s2["state"], "AWAITING_CONFIRMATION")
+                self.assertIn("HSR Layout Sector 2, Bengaluru", s2["tasks"][0]["summary"])
+                self.assertTrue(client.get("/api/workspace").json()["office_configured"])
+
+                # 3. Confirm meal + book repeated Ola rides so RL memory reinforces provider and office.
+                client.post(
+                    f"/api/sessions/{sid1}/readback-finished",
+                    json={"quote_version": s2["quote_version"]},
+                ).raise_for_status()
+                cap1 = client.post(f"/api/sessions/{sid1}/audio-start").json()["capture_id"]
+                done1 = self._upload_confirm(app, client, sid1, cap1, "Confirm").json()
+                self.assertEqual(done1["state"], "COMPLETED")
+
+                for _ in range(2):
+                    rcab = client.post(
+                        "/api/voice-command",
+                        json={
+                            "text": "Book an Ola cab from office to Indiranagar at 6 PM",
+                            "session_id": None,
+                        },
+                    )
+                    scab = rcab.json()
+                    self.assertEqual(scab["state"], "AWAITING_CONFIRMATION")
+                    self.assertIn("HSR Layout Sector 2, Bengaluru", scab["tasks"][0]["summary"])
+                    csid = scab["session_id"]
+                    client.post(
+                        f"/api/sessions/{csid}/readback-finished",
+                        json={"quote_version": scab["quote_version"]},
+                    ).raise_for_status()
+                    ccap = client.post(f"/api/sessions/{csid}/audio-start").json()["capture_id"]
+                    cdone = self._upload_confirm(app, client, csid, ccap, "Confirm").json()
+                    self.assertEqual(cdone["state"], "COMPLETED")
+
+                # 4. Subsequent cab without explicit vendor recalls reinforced preferred vendor ("Ola").
+                rnext = client.post(
+                    "/api/voice-command",
+                    json={"text": "Book a cab to Whitefield at 5 PM", "session_id": None},
+                ).json()
+                self.assertEqual(rnext["state"], "AWAITING_CONFIRMATION")
+                self.assertEqual(rnext["tasks"][0]["vendor"], "Ola")
+
+                # 5. Dashboard exposes memories and Forget resets office_configured=False.
+                self.assertEqual(
+                    client.post(
+                        "/api/dashboard/login", json={"password": "test-dash-password"}
+                    ).status_code,
+                    200,
+                )
+                office_meta = client.get("/api/dashboard/office").json()
+                self.assertTrue(office_meta["office_configured"])
+                mem_keys = {m["memory_key"]: m for m in office_meta["memories"]}
+                self.assertIn("office_address", mem_keys)
+                self.assertEqual(mem_keys["office_address"]["value"], "HSR Layout Sector 2, Bengaluru")
+                self.assertGreaterEqual(mem_keys["office_address"]["reward_score"], 0.75)
+                self.assertLessEqual(mem_keys["office_address"]["reward_score"], 1.0)
+                self.assertEqual(mem_keys["preferred_cab_provider"]["value"], "Ola")
+                self.assertGreaterEqual(mem_keys["preferred_cab_provider"]["reward_score"], 0.75)
+                self.assertLessEqual(mem_keys["preferred_cab_provider"]["reward_score"], 1.0)
+
+                after_del = client.post(
+                    "/api/dashboard/memories/delete",
+                    json={"memory_key": "office_address"},
+                )
+                self.assertEqual(after_del.status_code, 200)
+                self.assertFalse(after_del.json()["office_configured"])
+                self.assertFalse(client.get("/api/workspace").json()["office_configured"])
+
+                # 6. Conversation transcript turns were recorded and exposed in session & dashboard.
+                sess1 = client.get(f"/api/sessions/{sid1}").json()
+                turns1 = sess1["turns"]
+                self.assertEqual(
+                    [(t["speaker"], t["channel"]) for t in turns1],
+                    [
+                        ("user", "text"),
+                        ("agent", "text"),
+                        ("user", "text"),
+                        ("agent", "text"),
+                        ("user", "text"),
+                        ("agent", "text"),
+                        ("user", "voice"),
+                        ("agent", "voice"),
+                    ],
+                )
+                self.assertEqual(turns1[0]["text"], "Order veg lunch for 8 people")
+                self.assertIn("Coordinator Dashboard", turns1[1]["text"])
+                self.assertIn("Set office address", turns1[2]["text"])
+                self.assertIn("Coordinator Dashboard", turns1[3]["text"])
+                self.assertEqual(turns1[4]["text"], "Resume request")
+                self.assertIn("Meal placed", turns1[7]["text"])
+
+                dash_orders = client.get("/api/dashboard/orders").json()
+                meal_order = next(
+                    o for o in dash_orders["orders"] if o.get("session_id") == sid1
+                )
+                self.assertEqual(len(meal_order["turns"]), 8)
+                open_req = next(
+                    r for r in dash_orders["open_requests"] if r.get("session_id") == rnext["session_id"]
+                )
+                self.assertEqual(len(open_req["turns"]), 2)
+
+            # 7. Restart persistence: conversation_turns survive app restart cleanly.
+            app_restarted = create_app(settings)
+            with TestClient(app_restarted) as client2:
+                restored = client2.get(f"/api/sessions/{sid1}").json()
+                self.assertEqual(len(restored["turns"]), 8)
+                self.assertEqual(restored["turns"][0]["text"], "Order veg lunch for 8 people")
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from collections import OrderedDict
 import contextlib
 import logging
 import re
+import time
 from typing import Optional
 
 from google import genai
@@ -39,8 +40,11 @@ def _prepare_spoken_text(message: str) -> str:
         spoken,
         flags=re.IGNORECASE,
     )
-    # Avoid reading 64-character hex confirmation hashes aloud.
-    spoken = re.sub(r"\s*\((?:CAB|ONDC)-[0-9a-f]{16,}\)", "", spoken)
+    # Speak counts cleanly ("6 Veg Executive Thali", never "6 ex") and pause cleanly on dots.
+    spoken = re.sub(r"\b(\d+)\s*[×]\s*", r"\1 ", spoken)
+    spoken = re.sub(r"\s*·\s*", ", ", spoken)
+    # Avoid reading long confirmation receipt IDs aloud in voice output.
+    spoken = re.sub(r"\s*\((?:CAB|FOD|ONDC)-[0-9a-f]{6,}\)", "", spoken, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", spoken).strip()
 
 
@@ -145,6 +149,8 @@ class SpeechService:
             return cached
 
         task = self._inflight.get(key)
+        started = time.perf_counter()
+        cache_hit = False
         if task is None:
             async def _produce() -> bytes:
                 client = await self._get_client()
@@ -164,8 +170,18 @@ class SpeechService:
                         self._store_cache(key, done_task.result())
 
             task.add_done_callback(_on_done)
+        else:
+            cache_hit = True
 
         audio = await asyncio.shield(task)
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        logger.info(
+            "Vertex TTS %dB in %dms (lang=%s, shared=%s)",
+            len(audio),
+            elapsed_ms,
+            language,
+            cache_hit,
+        )
         return audio
 
     def prefetch(self, message: str, *, language: str = "en") -> None:

@@ -8,8 +8,8 @@
     <link rel="icon" href="/assets/mark.svg" type="image/svg+xml" />
     <link rel="preload" href="/assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/fonts.css" />
-    <link rel="stylesheet" href="/receipt-panel.css" />
-    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/receipt-panel.css?v=6" />
+    <link rel="stylesheet" href="/styles.css?v=6" />
   </head>
   <body>
     <a class="skip" href="#main">Skip to voice agent</a>
@@ -82,7 +82,11 @@
             </button>
           </div>
           <div class="listen-toggles">
-            <label class="listen-option">
+            <div id="office-setup-actions" class="stage-meta" hidden>
+            <a class="btn primary" href="/dashboard/#office-settings">Open office settings</a>
+            <button class="btn secondary" id="resume-request" type="button">Resume request</button>
+          </div>
+          <label class="listen-option">
               <input type="checkbox" id="hands-free" checked />
               <span>Hands-free conversation</span>
             </label>
@@ -281,6 +285,6 @@
     </dialog>
 
     <noscript>Enable JavaScript to use the Silky voice agent.</noscript>
-    <script type="module" src="/app.js"></script>
+    <script type="module" src="/app.js?v=7"></script>
   </body>
 </html>

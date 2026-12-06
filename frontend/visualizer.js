@@ -6,6 +6,7 @@ export function makeVisualizer(canvas) {
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   let frame = 0;
   let mode = "idle";
+  let inView = true;
   let phase = 0;
   let targetLevel = 0;
   let smoothedLevel = 0;
@@ -70,7 +71,7 @@ export function makeVisualizer(canvas) {
   }
 
   function tick(now) {
-    if (mode === "idle" || reduced.matches || document.hidden) {
+    if (mode === "idle" || reduced.matches || document.hidden || !inView) {
       frame = 0;
       return;
     }
@@ -87,9 +88,16 @@ export function makeVisualizer(canvas) {
   function update() {
     cancelAnimationFrame(frame);
     draw();
-    if (mode !== "idle" && !reduced.matches && !document.hidden) {
+    if (mode !== "idle" && !reduced.matches && !document.hidden && inView) {
       frame = requestAnimationFrame(tick);
     }
+  }
+
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver(([entry]) => {
+      inView = Boolean(entry?.isIntersecting);
+      update();
+    }).observe(canvas);
   }
 
   new ResizeObserver(draw).observe(canvas);
@@ -126,6 +134,7 @@ export function makeHeroField(canvas, container) {
   let pulses = [];
   let frame = 0;
   let mode = "idle";
+  let inView = true;
   let targetLevel = 0;
   let smoothedLevel = 0;
   let clock = 0;
@@ -311,7 +320,7 @@ export function makeHeroField(canvas, container) {
   }
 
   function loop() {
-    if (reduced.matches || document.hidden) {
+    if (reduced.matches || document.hidden || !inView) {
       frame = 0;
       return;
     }
@@ -325,7 +334,14 @@ export function makeHeroField(canvas, container) {
       step();
       return;
     }
-    if (!document.hidden) frame = requestAnimationFrame(loop);
+    if (!document.hidden && inView) frame = requestAnimationFrame(loop);
+  }
+
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver(([entry]) => {
+      inView = Boolean(entry?.isIntersecting);
+      syncState();
+    }).observe(container);
   }
 
   container.addEventListener("pointermove", (event) => {

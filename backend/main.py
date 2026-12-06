@@ -2,9 +2,10 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from backend.config import REPO_ROOT, Settings
 from backend.dashboard import dashboard_router
+from backend.db import SilkyDatabase
 from backend.orchestrator import VoiceOrchestrator
 from backend.policy_engine import (
     ApprovalConflictError,
@@ -25,17 +27,59 @@ from backend.speech import SpeechService
 logger = logging.getLogger(__name__)
 
 
+def _configure_timestamp_logging() -> None:
+    """Ensure Silky backend and uvicorn console logs include millisecond timestamps."""
+    fmt = "%(asctime)s.%(msecs)03d %(levelname)s %(name)s: %(message)s"
+    datefmt = "%H:%M:%S"
+    formatter = logging.Formatter(fmt=fmt, datefmt=datefmt)
+
+    backend_log = logging.getLogger("backend")
+    backend_log.setLevel(logging.INFO)
+    if not backend_log.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(formatter)
+        backend_log.addHandler(handler)
+        backend_log.propagate = False
+
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uv_log = logging.getLogger(name)
+        for handler in uv_log.handlers:
+            existing = handler.formatter
+            existing_fmt = getattr(existing, "_fmt", "") or ""
+            if existing is not None and "%(asctime)s" not in existing_fmt:
+                new_fmt = f"%(asctime)s.%(msecs)03d {existing_fmt}"
+                try:
+                    kwargs: dict[str, Any] = {"fmt": new_fmt, "datefmt": datefmt}
+                    if hasattr(existing, "use_colors"):
+                        kwargs["use_colors"] = existing.use_colors
+                    handler.setFormatter(type(existing)(**kwargs))
+                except Exception:  # noqa: BLE001
+                    existing._fmt = new_fmt
+                    existing.datefmt = datefmt
+                    existing._style._fmt = new_fmt
+
+
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     """Create the configured FastAPI application instance."""
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        _configure_timestamp_logging()
         resolved_settings = settings or Settings()
-        session_manager = SessionManager(resolved_settings)
+        db: Optional[SilkyDatabase] = None
+        if resolved_settings.use_database:
+            db = SilkyDatabase(resolved_settings)
+            await asyncio.to_thread(
+                db.initialize_sync,
+                legacy_ledger_path=resolved_settings.ledger_path,
+                legacy_sessions_path=resolved_settings.sessions_path,
+            )
+        session_manager = SessionManager(resolved_settings, db=db)
         await session_manager.resume_interrupted()
         speech_service = SpeechService(resolved_settings)
         orchestrator = VoiceOrchestrator(resolved_settings, session_manager, speech=speech_service)
         application.state.settings = resolved_settings
+        application.state.db = db
         application.state.sessions = session_manager
         application.state.orchestrator = orchestrator
         application.state.speech = speech_service
@@ -45,6 +89,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         finally:
             await session_manager.close()
             await speech_service.close()
+            if db is not None:
+                await db.close()
 
     application = FastAPI(title="Silky API", lifespan=lifespan)
     application.add_middleware(
@@ -90,8 +136,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         profile = settings.coordinator_profile
         return {
             "budget_caps": settings.budget_caps.model_dump(),
+            "office_configured": bool(profile.office_configured and profile.contact_phone),
+            "office_name": profile.office_name,
             "office_location": profile.office_location,
             "delivery_location": profile.default_delivery_location,
+            "approver_name": profile.approver_name,
             "timezone": profile.timezone,
         }
 
@@ -181,7 +230,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         session_id: str,
         request: Request,
         quote_version: int = Query(ge=0),
-        prompt: Optional[Literal["anything_else"]] = Query(default=None),
+        prompt: Optional[Literal["anything_else", "executing"]] = Query(default=None),
     ) -> Response:
         try:
             snapshot = await request.app.state.sessions.get_snapshot(session_id)
@@ -192,15 +241,24 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         settings = request.app.state.settings
         if settings.cloud_ready_reason:
             raise HTTPException(503, "Spoken replies need a configured Vertex project.")
-        spoken_text = (
-            (
+        if prompt == "anything_else":
+            spoken_text = (
                 "Confirm karne se pehle kya aap kuch aur add ya change karna chahte hain?"
                 if snapshot.language == "hinglish"
                 else "Would you like to do anything else, or make any changes before confirming?"
             )
-            if prompt == "anything_else"
-            else snapshot.message
-        )
+        elif prompt == "executing":
+            spoken_text = (
+                "Approved! Aapka order place kar rahi hoon."
+                if snapshot.language == "hinglish"
+                else "Approved! Placing your order now."
+            )
+        else:
+            spoken_text = (
+                snapshot.readback_message
+                if snapshot.readback_message and not snapshot.retry_approval_turn_id
+                else snapshot.message
+            )
         try:
             async with asyncio.timeout(25):
                 audio = await request.app.state.speech.synthesize(
@@ -297,6 +355,20 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     application.include_router(dashboard_router)
     application.mount("/", StaticFiles(directory=REPO_ROOT / "frontend", html=True), name="frontend")
+
+    @application.middleware("http")
+    async def log_timing_and_cache_headers(request: Request, call_next: Any) -> Response:
+        started = time.perf_counter()
+        resp = await call_next(request)
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        path = request.url.path
+        if path in {"/", "/dashboard/"} or path.endswith((".html", ".js", ".css")):
+            resp.headers["Cache-Control"] = "no-cache"
+        elif path.startswith("/api/"):
+            resp.headers["X-Response-Time"] = f"{elapsed_ms}ms"
+            logger.info("%s %s -> %s (%dms)", request.method, path, resp.status_code, elapsed_ms)
+        return resp
+
     return application
 
 

@@ -97,6 +97,88 @@
           </article>
         </div>
 
+        <section class="panel" id="office-settings" aria-labelledby="office-heading">
+          <div class="panel-head">
+            <div class="section-title">
+              <h2 id="office-heading">Office details</h2>
+            </div>
+            <div class="office-pills">
+              <span class="status-badge warn" id="office-configured-pill">Office setup needed</span>
+            </div>
+          </div>
+          <p class="office-note">
+            Configure your office details once. Saying “our office” in rides or food orders automatically reuses these values.
+          </p>
+          <form id="office-form" class="office-form">
+            <label class="office-field">
+              <span>Office / Company name</span>
+              <input
+                type="text"
+                id="office-name"
+                placeholder="e.g. Acme Tech HQ"
+                maxlength="120"
+              />
+            </label>
+            <label class="office-field">
+              <span>Office pickup &amp; delivery address *</span>
+              <input
+                type="text"
+                id="office-location"
+                placeholder="e.g. HSR Layout Sector 2, Bengaluru"
+                maxlength="240"
+                required
+              />
+            </label>
+            <label class="office-field">
+              <span>Contact phone number *</span>
+              <input
+                type="tel"
+                id="office-phone"
+                required
+                autocomplete="tel"
+                placeholder="e.g. +91 98765 43210"
+                pattern="(?:\+91(?: |-)?)?[0-9](?:(?: |-)?[0-9]){9}"
+                title="Enter a 10-digit Indian contact number, optionally starting with +91."
+              />
+            </label>
+            <label class="office-field">
+              <span>Coordinator / Approver name</span>
+              <input
+                type="text"
+                id="office-approver"
+                placeholder="e.g. Rupesh Chavan"
+                maxlength="100"
+                required
+              />
+            </label>
+            <label class="office-field">
+              <span>Cab spend cap (₹)</span>
+              <input type="number" id="cap-cab" min="1" step="1" required />
+            </label>
+            <label class="office-field">
+              <span>Team meal cap (₹)</span>
+              <input type="number" id="cap-meal" min="1" step="1" required />
+            </label>
+            <label class="office-field">
+              <span>Meal cap / person (₹)</span>
+              <input type="number" id="cap-per-head" min="1" step="1" required />
+            </label>
+            <div class="office-actions">
+              <button type="submit" class="btn primary" id="office-save-btn">
+                Save office settings
+              </button>
+              <span class="office-feedback" id="office-feedback" role="status"></span>
+            </div>
+          </form>
+          <div class="memory-panel">
+            <div class="memory-head">
+              <h3>Learned workspace memory cache</h3>
+              <span class="memory-subtitle">Reinforced from voice clarifications &amp; confirmed orders</span>
+            </div>
+            <div id="memories-list" class="memories-list"></div>
+          </div>
+        </section>
+
         <section class="panel" aria-labelledby="orders-heading">
           <div class="panel-head">
             <div class="section-title">
@@ -131,10 +213,28 @@
             </div>
             <span class="count-pill" id="open-count">0 active</span>
           </div>
+          <p class="decision-status" id="decision-status" role="status" tabindex="-1"></p>
           <div class="open-list" id="open-list"></div>
         </section>
       </section>
     </main>
+
+    <dialog id="request-review" aria-labelledby="review-title">
+      <form id="review-form">
+        <h2 id="review-title"></h2>
+        <ul id="review-items"></ul>
+        <p id="review-total"></p>
+        <p id="review-policy"></p>
+        <label id="review-reason-field" hidden>
+          Reason for rejection (optional)
+          <textarea id="review-reason" maxlength="240" rows="2"></textarea>
+        </label>
+        <div class="review-actions">
+          <button type="button" id="review-cancel" class="btn secondary" autofocus>Go back</button>
+          <button type="submit" id="review-submit" class="btn primary"></button>
+        </div>
+      </form>
+    </dialog>
 
     <noscript>Enable JavaScript to sign in and view the coordinator dashboard.</noscript>
     <script type="module" src="/dashboard/dashboard.js"></script>

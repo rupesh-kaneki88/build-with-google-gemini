@@ -238,14 +238,16 @@ svg.icon {
   width: 100%;
 }
 .agent-stage {
-  position: sticky;
-  top: 0;
+  position: relative;
+  z-index: 1;
   isolation: isolate;
-  min-height: 90svh;
+  contain: layout paint;
+  overflow-anchor: none;
+  min-height: clamp(320px, 50svh, 460px);
   display: grid;
   place-items: center;
   overflow: hidden;
-  padding: 55px 22px 72px;
+  padding: 34px 22px 42px;
   color: #142135;
   text-align: center;
   background:
@@ -296,6 +298,7 @@ svg.icon {
 .request-sheet {
   position: relative;
   z-index: 2;
+  overflow-anchor: auto;
   min-height: 46svh;
   display: flex;
   flex-direction: column;
@@ -932,7 +935,7 @@ dialog::backdrop {
     padding-inline: 7px;
   }
   .agent-stage {
-    min-height: 86svh;
+    min-height: clamp(320px, 50svh, 460px);
     padding: 38px 20px 55px;
   }
   .request-sheet {

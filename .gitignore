@@ -22,7 +22,12 @@ __pycache__/
 
 # Runtime data
 expenses.json
+.silky_sessions.json
 .speakonce_sessions.json
+silky.db
+*.db
+*.db-wal
+*.db-shm
 *.log
 
 # Frontend dependencies and local editor files
